@@ -221,3 +221,21 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# SwiftPM, private configuration, captures and generated data
+.build/
+.swiftpm/
+.DS_Store
+.env*
+*.xcuserstate
+xcuserdata/
+*.p12
+*.pem
+*.key
+*.keychain*
+**/DeepSeekSecret.swift
+reports/
+output/
+*.log
+*.wav
+*.jsonl

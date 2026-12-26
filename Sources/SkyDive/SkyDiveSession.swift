@@ -1,0 +1,961 @@
+import LiveHarness
+import Combine
+import AppKit
+import SwiftUI
+import DiveCore
+
+enum PermissionNeed: String, CaseIterable, Identifiable {
+    case accessibility
+    case screenRecording
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .accessibility: return "辅助功能"
+        case .screenRecording: return "屏幕录制"
+        }
+    }
+
+    var purpose: String {
+        switch self {
+        case .accessibility: return "点击、输入并读取窗口控件"
+        case .screenRecording: return "8 FPS 画面采集与变化门控"
+        }
+    }
+
+    var settingsURL: URL? {
+        let anchor = self == .accessibility ? "Privacy_Accessibility" : "Privacy_ScreenCapture"
+        return URL(string: "x-apple.systempreferences:com.apple.preference.security?\(anchor)")
+    }
+}
+
+@MainActor
+final class SkyDiveSession: ObservableObject {
+    // Composer & Mode
+    @Published var promptText = ""
+    @Published var mode: AgentMode = .act {
+        didSet {
+            guard oldValue != mode else { return }
+            permissionReminderDismissed = false
+            refreshPermissions()
+            voice.syncPanelMode(mode)
+        }
+    }
+    @Published var decisionMode: DecisionMode = .automatic
+    @Published var reflectMode: ReflectMode = .onDemand
+    @Published var useComputerMemory: Bool = true
+    @Published var playCompletionSound: Bool = {
+        if UserDefaults.standard.object(forKey: "skydive.playCompletionSound") == nil { return true }
+        return UserDefaults.standard.bool(forKey: "skydive.playCompletionSound")
+    }() {
+        didSet {
+            UserDefaults.standard.set(playCompletionSound, forKey: "skydive.playCompletionSound")
+        }
+    }
+    /// Optional step ceiling (`nil` = unlimited continuous execution).
+    @Published var maxSteps: Int? = nil
+    /// Minimum fraction of sampled screen channels that must change significantly (default 2.5%).
+    @Published var changeThresholdPercent: Double = 2.5
+    @Published private(set) var memoryCount: Int = 0
+    @Published private(set) var recentMemories: [MemoryEntry] = []
+
+    // Window & UI state
+    @Published var compact = false
+    @Published private(set) var compactResultVisible = false
+    @Published var showSettings = false
+    @Published var showHistory = false
+    @Published var shortcutRegistered = false
+    @Published var taskTitle = ""
+
+    // Target capture scope (.auto = follow active window across displays, or lock a display/window)
+    @Published var availableDisplays: [DisplayDescriptor] = []
+    @Published var availableWindows: [WindowDescriptor] = []
+    @Published var captureScope: CaptureScope = .auto
+    private(set) var lastExternalPID: pid_t?
+
+    // Permissions (managed inline in panel settings + lightweight onboarding card)
+    @Published var accessibilityTrusted = AXIsProcessTrusted()
+    @Published var screenRecordingAllowed = CGPreflightScreenCaptureAccess()
+    @Published var permissionReminderDismissed = false
+    @Published var screenRecordingNeedsRestart = false
+    private var permissionWatch: Task<Void, Never>?
+    private var lastMissingPermissions: Set<PermissionNeed> = []
+
+    // Task state & multi-turn session
+    @Published var state = TaskSessionState()
+    @Published var followUpText = ""
+    @Published private(set) var conversationTurns: [ConversationTurn] = []
+    private var conversation = MultiTurnSession()
+    private var sharedContextThread = ContextThread(contextWindow: 128_000)
+    private var activeTaskGeneration: UInt64 = 0
+
+    @Published var inCall = false
+    @Published var voiceActive = false
+    private var callObserver: AnyCancellable?
+    private var voiceActiveObserver: AnyCancellable?
+    let voice = VoiceBridge()
+    func voiceFloor(_ occupied: Bool) { engine.voiceOccupied = occupied }
+    func warmupNetwork() { engine.warmupConnections() }
+    func waitForPreviousRun() async { await activeTask?.value }
+    func submitVoice(_ goal: String, guide: Bool) {
+        let trimmed = goal.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        if LocalCommand.isStop(trimmed) {
+            stop(reason: "已根据语音指令停止")
+            return
+        }
+        compact = false
+        mode = guide ? .guide : .act
+        if isWorking {
+            submitGoal(trimmed, keepConversation: true)
+        } else {
+            promptText = trimmed
+            submitGoal(trimmed, keepConversation: !conversationTurns.isEmpty)
+        }
+    }
+
+    struct ExternalMCPTaskResult: Sendable {
+        let ok: Bool
+        let phase: String
+        let message: String
+        let steps: Int
+        let durationMs: Int
+        let tokens: Int
+        let stepSummaries: [String]
+        let errorCode: String?
+    }
+
+    /// Runs a closed-loop desktop task triggered by an external MCP agent (e.g. WorkBuddy, Claude Code),
+    /// surfacing progress & one-click abort in the OhMyDive HUD while returning a concise final result.
+    func runExternalMCPTask(
+        goal: String,
+        clientName: String,
+        maxSteps: Int?,
+        continueConversation: Bool = false
+    ) async -> ExternalMCPTaskResult {
+        let trimmed = goal.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return ExternalMCPTaskResult(
+                ok: false, phase: "failed", message: "任务指令为空",
+                steps: 0, durationMs: 0, tokens: 0, stepSummaries: [], errorCode: "invalid_arguments"
+            )
+        }
+        guard !isWorking else {
+            return ExternalMCPTaskResult(
+                ok: false, phase: "failed", message: "OhMyDive 当前正在执行其他任务",
+                steps: 0, durationMs: 0, tokens: 0, stepSummaries: [], errorCode: "task_busy"
+            )
+        }
+
+        if !continueConversation {
+            conversation.reset()
+            conversationTurns = []
+            sharedContextThread = ContextThread(contextWindow: 128_000)
+        }
+
+        let t0 = Date()
+        showSettings = false
+        showHistory = false
+        compactResultDismissTask?.cancel()
+        compactResultDismissTask = nil
+        compactResultVisible = false
+        refreshPermissions()
+        mode = .act
+        let shortClient = clientName.split(separator: "/").first.map(String.init) ?? clientName
+        taskTitle = "[\(shortClient)] \(trimmed)"
+
+        let plan = conversation.beginTurn(
+            goal: trimmed,
+            mode: .act,
+            wasWorking: false
+        )
+        conversationTurns = conversation.turns
+        let runGen = plan.generation
+        activeTaskGeneration = runGen
+
+        guard let taskID = state.start(maxSteps: maxSteps ?? 0, message: "收到 \(shortClient) 任务，正在准备…") else {
+            return ExternalMCPTaskResult(
+                ok: false, phase: "failed", message: "无法启动任务状态机",
+                steps: 0, durationMs: 0, tokens: 0, stepSummaries: [], errorCode: "task_busy"
+            )
+        }
+
+        let config = EngineConfig(
+            policy: TaskPolicy(
+                mode: .act,
+                decisionMode: decisionMode,
+                reflectMode: reflectMode,
+                useComputerMemory: useComputerMemory,
+                maxSteps: maxSteps
+            ),
+            capture: MacCaptureSettings(
+                changeRatioThreshold: max(0.005, changeThresholdPercent / 100.0),
+                captureScope: captureScope,
+                lastExternalPID: lastExternalPID
+            )
+        )
+        let startingThread = continueConversation ? sharedContextThread : ContextThread(contextWindow: 128_000)
+
+        let runner = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                if self.activeTaskGeneration == runGen {
+                    let finalStatus: ConversationTurnStatus
+                    switch self.state.phase {
+                    case .completed: finalStatus = .completed
+                    case .interrupted, .suspended: finalStatus = .interrupted
+                    default: finalStatus = .failed
+                    }
+                    self.conversation.finishTurn(
+                        generation: runGen,
+                        status: finalStatus,
+                        outcome: self.state.message,
+                        executedActions: self.state.history.map(\.summary)
+                    )
+                    self.conversationTurns = self.conversation.turns
+                    self.activeTask = nil
+                    self.resolvePendingContinuationsOnStop()
+                    self.refreshMemory()
+                    self.handleTaskFinished()
+                }
+            }
+            do {
+                try await engine.run(
+                    goal: trimmed,
+                    apiKey: ModelCredentials.apiKey,
+                    config: config,
+                    priorConversationContext: plan.priorContextForModel,
+                    initialContextThread: startingThread,
+                    onContextThreadUpdate: { [weak self] updated in
+                        guard let self, self.activeTaskGeneration == runGen else { return }
+                        self.sharedContextThread = updated
+                    },
+                    logger: RunLogger(fileURL: RunLogger.defaultLogURL()),
+                    emit: { [weak self] event in
+                        guard let self, self.activeTaskGeneration == runGen, self.state.activeID == taskID else { return }
+                        self.state.receive(event, from: taskID)
+                    },
+                    setCompact: { [weak self] folded in
+                        guard let self, self.activeTaskGeneration == runGen else { return }
+                        self.compact = folded
+                    },
+                    confirm: { [weak self] _ in
+                        guard let self else { return false }
+                        self.compact = false
+                        return await withTaskCancellationHandler {
+                            await withCheckedContinuation { cont in
+                                if Task.isCancelled {
+                                    cont.resume(returning: false)
+                                } else {
+                                    self.confirmationContinuation = cont
+                                }
+                            }
+                        } onCancel: {
+                            Task { @MainActor in self.rejectPendingAction() }
+                        }
+                    },
+                    waitForGuideAdvance: { [weak self] in
+                        guard let self else { return }
+                        await withTaskCancellationHandler {
+                            await withCheckedContinuation { cont in
+                                if Task.isCancelled { cont.resume() }
+                                else { self.guideAdvanceContinuation = cont }
+                            }
+                        } onCancel: {
+                            Task { @MainActor in self.advanceGuideStep() }
+                        }
+                    },
+                    onTakeover: { [weak self] reason in
+                        guard let self, self.activeTaskGeneration == runGen else { return }
+                        self.stop(reason: reason)
+                    }
+                )
+            } catch is CancellationError {
+                guard self.activeTaskGeneration == runGen else { return }
+                RunLogger.appendLine("INTERRUPTED MCP 任务已停止")
+                state.receive(.interrupted("任务已停止"), from: taskID)
+            } catch let interrupt as UserInterruption {
+                guard self.activeTaskGeneration == runGen else { return }
+                RunLogger.appendLine("INTERRUPTED \(interrupt.localizedDescription)")
+                state.receive(.interrupted(interrupt.localizedDescription), from: taskID)
+            } catch {
+                guard self.activeTaskGeneration == runGen else { return }
+                RunLogger.appendLine("FAILED \(error.localizedDescription)")
+                state.receive(.failed(error.localizedDescription), from: taskID)
+            }
+        }
+        activeTask = runner
+        await runner.value
+
+        let elapsed = Int(Date().timeIntervalSince(t0) * 1000)
+        let phaseStr: String
+        let errCode: String?
+        if activeTaskGeneration != runGen {
+            phaseStr = "interrupted"
+            errCode = "superseded"
+        } else {
+            switch state.phase {
+            case .completed: phaseStr = "completed"; errCode = nil
+            case .suspended: phaseStr = "suspended"; errCode = "progress_stalled"
+            case .interrupted: phaseStr = "interrupted"; errCode = "interrupted"
+            default: phaseStr = "failed"; errCode = "task_failed"
+            }
+        }
+        return ExternalMCPTaskResult(
+            ok: activeTaskGeneration == runGen && state.phase == .completed,
+            phase: phaseStr,
+            message: state.message,
+            steps: state.history.count,
+            durationMs: elapsed,
+            tokens: state.totalTokens,
+            stepSummaries: state.history.map(\.summary),
+            errorCode: errCode
+        )
+    }
+
+    let memory: ComputerMemory
+    private let overlay: ScreenOverlay
+    private let engine: AgentEngine
+    private var activeTask: Task<Void, Never>?
+    private var compactResultDismissTask: Task<Void, Never>?
+    private var compactResultHovering = false
+    private var confirmationContinuation: CheckedContinuation<Bool, Never>?
+    private var guideAdvanceContinuation: CheckedContinuation<Void, Never>?
+    private var workspaceObserver: NSObjectProtocol?
+
+    var isWorking: Bool { activeTask != nil || state.isActive }
+
+    var selectedWindowLabel: String {
+        switch captureScope {
+        case .auto:
+            return availableDisplays.count > 1 ? "自动跟随·多屏" : "自动跟随前台"
+        case .display(let id):
+            if let d = availableDisplays.first(where: { $0.id == id }) {
+                return "屏幕 \(d.index) · \(d.spatialLabel)"
+            }
+            return "锁定屏幕"
+        case .window(let id):
+            if let win = availableWindows.first(where: { $0.id == id }) {
+                return win.displayLabel
+            }
+            return "自动跟随前台"
+        }
+    }
+
+    init(overlay: ScreenOverlay, takeover: TakeoverMonitor) {
+        let mem = ComputerMemory(storageURL: ComputerMemory.defaultStorageURL())
+        self.memory = mem
+        self.overlay = overlay
+        self.engine = AgentEngine(overlay: overlay, takeover: takeover, memory: mem)
+        refreshPermissions()
+        refreshMemory()
+        observeExternalApps()
+        voice.bind(self)
+        callObserver = voice.model.$calling.removeDuplicates().sink { [weak self] in self?.inCall = $0 }
+        voiceActiveObserver = Publishers.CombineLatest4(
+            voice.model.$calling,
+            voice.model.$connecting,
+            voice.model.$requesting,
+            voice.model.$autoCall
+        )
+        .map { $0 || $1 || $2 || $3 }
+        .removeDuplicates()
+        .sink { [weak self] in self?.voiceActive = $0 }
+        engine.warmupConnections()
+    }
+
+    deinit {
+        permissionWatch?.cancel()
+        compactResultDismissTask?.cancel()
+        if let workspaceObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(workspaceObserver)
+        }
+    }
+
+    private func observeExternalApps() {
+        let myPID = ProcessInfo.processInfo.processIdentifier
+        if let front = NSWorkspace.shared.frontmostApplication, front.processIdentifier != myPID {
+            lastExternalPID = front.processIdentifier
+        }
+        workspaceObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+                  app.processIdentifier != myPID else { return }
+            Task { @MainActor in
+                guard let self else { return }
+                self.lastExternalPID = app.processIdentifier
+                self.recordPassiveSwitch(app: app)
+            }
+        }
+    }
+
+    private func recordPassiveSwitch(app: NSRunningApplication) {
+        guard useComputerMemory, !isWorking, AXIsProcessTrusted() else { return }
+        let pid = app.processIdentifier
+        let appName = app.localizedName ?? app.bundleIdentifier ?? ""
+        guard !appName.isEmpty else { return }
+        let mem = memory
+        Task { [weak self] in
+            let recorded = await Task.detached(priority: .utility) { () -> Bool in
+                let axApp = AXUIElementCreateApplication(pid)
+                AXUIElementSetMessagingTimeout(axApp, 0.10)
+                var title = ""
+                if let focused = AccessibilityReader.readAttribute(axApp, kAXFocusedWindowAttribute),
+                   CFGetTypeID(focused) == AXUIElementGetTypeID() {
+                    title = (AccessibilityReader.readAttribute(focused as! AXUIElement, kAXTitleAttribute) as? String) ?? ""
+                }
+                let snap = AccessibilityReader.snapshot(pid: pid, fallbackRect: .zero, maxElements: 16, budgetMs: 90)
+                return mem.record(appName: appName, windowTitle: title, visibleText: snap.visibleTextSummary)
+            }.value
+            if recorded {
+                self?.refreshMemory()
+            }
+        }
+    }
+
+    func refreshMemory() {
+        memoryCount = memory.count
+        recentMemories = memory.recent(limit: 5)
+    }
+
+    func clearMemory() {
+        memory.clear()
+        refreshMemory()
+    }
+
+    var requiredPermissions: [PermissionNeed] {
+        mode == .act ? [.accessibility, .screenRecording] : [.screenRecording]
+    }
+
+    func isGranted(_ need: PermissionNeed) -> Bool {
+        switch need {
+        case .accessibility: return accessibilityTrusted
+        case .screenRecording: return screenRecordingAllowed
+        }
+    }
+
+    var missingPermissions: [PermissionNeed] {
+        requiredPermissions.filter { !isGranted($0) }
+    }
+
+    var grantedPermissionCount: Int {
+        requiredPermissions.count - missingPermissions.count
+    }
+
+    var shouldShowPermissionCard: Bool {
+        !showSettings && !isWorking && !missingPermissions.isEmpty && !permissionReminderDismissed
+    }
+
+    var shouldShowRestartBanner: Bool {
+        !showSettings && !isWorking && missingPermissions.isEmpty && screenRecordingNeedsRestart
+    }
+
+    func refreshPermissions() {
+        let ax = AXIsProcessTrusted()
+        let sr = CGPreflightScreenCaptureAccess()
+        if sr && !screenRecordingAllowed {
+            screenRecordingNeedsRestart = true
+        }
+        accessibilityTrusted = ax
+        screenRecordingAllowed = sr
+        let missing = Set(missingPermissions)
+        if !missing.isEmpty && !missing.isSubset(of: lastMissingPermissions) {
+            permissionReminderDismissed = false
+        }
+        lastMissingPermissions = missing
+        if missing.isEmpty {
+            stopPermissionWatch()
+        }
+    }
+
+    func requestPermission(_ need: PermissionNeed) {
+        switch need {
+        case .accessibility:
+            let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true]
+            accessibilityTrusted = AXIsProcessTrustedWithOptions(options as CFDictionary)
+        case .screenRecording:
+            screenRecordingAllowed = CGRequestScreenCaptureAccess()
+        }
+        refreshPermissions()
+        if let url = need.settingsURL {
+            NSWorkspace.shared.open(url)
+        }
+        startPermissionWatch()
+    }
+
+    func dismissPermissionReminder() {
+        permissionReminderDismissed = true
+    }
+
+    private func startPermissionWatch() {
+        guard permissionWatch == nil, !missingPermissions.isEmpty else { return }
+        permissionWatch = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(1200))
+                guard let self, !Task.isCancelled else { break }
+                self.refreshPermissions()
+                if self.missingPermissions.isEmpty { break }
+            }
+            self?.permissionWatch = nil
+        }
+    }
+
+    private func stopPermissionWatch() {
+        permissionWatch?.cancel()
+        permissionWatch = nil
+    }
+
+    func restartApp() {
+        let bundleURL = Bundle.main.bundleURL
+        guard bundleURL.pathExtension == "app" else {
+            NSApp.terminate(nil)
+            return
+        }
+        let config = NSWorkspace.OpenConfiguration()
+        config.createsNewApplicationInstance = true
+        NSWorkspace.shared.openApplication(at: bundleURL, configuration: config) { _, _ in
+            DispatchQueue.main.async { NSApp.terminate(nil) }
+        }
+    }
+
+    func refreshWindows() {
+        guard CGPreflightScreenCaptureAccess() else {
+            availableDisplays = []
+            availableWindows = []
+            return
+        }
+        Task {
+            if let snapshot = try? await WindowLocator.listDisplaysAndWindows() {
+                availableDisplays = snapshot.displays
+                availableWindows = snapshot.windows
+                switch captureScope {
+                case .window(let locked) where !snapshot.windows.contains(where: { $0.id == locked }):
+                    captureScope = .auto
+                case .display(let locked) where !snapshot.displays.contains(where: { $0.id == locked }):
+                    captureScope = .auto
+                default:
+                    break
+                }
+            }
+        }
+    }
+
+    func resetToComposer(clearText: Bool = false) {
+        guard !isWorking else { return }
+        compactResultDismissTask?.cancel()
+        compactResultDismissTask = nil
+        compactResultVisible = false
+        state.reset()
+        showHistory = false
+        if clearText {
+            promptText = ""
+            followUpText = ""
+        }
+    }
+
+    /// Starts a fresh multi-turn conversation: stops any active task + in-flight LLM, clears
+    /// conversation history and persisted LLM ContextThread, and returns to the idle composer.
+    func startNewConversation() {
+        if isWorking {
+            stop(reason: "已开启新对话，旧任务已停止", expandPanel: false)
+        }
+        conversation.reset()
+        conversationTurns = []
+        activeTaskGeneration = conversation.generation
+        sharedContextThread = ContextThread(contextWindow: 128_000)
+        compactResultDismissTask?.cancel()
+        compactResultDismissTask = nil
+        compactResultVisible = false
+        state.reset()
+        showHistory = false
+        promptText = ""
+        followUpText = ""
+    }
+
+    func expandCompactResult() {
+        compactResultDismissTask?.cancel()
+        compactResultDismissTask = nil
+        compactResultVisible = false
+        compact = false
+    }
+
+    func dismissCompactResult(resetState: Bool = true) {
+        compactResultDismissTask?.cancel()
+        compactResultDismissTask = nil
+        compactResultVisible = false
+        if resetState && !isWorking {
+            state.reset()
+            showHistory = false
+        }
+    }
+
+    func setCompactResultHovering(_ hovering: Bool) {
+        compactResultHovering = hovering
+        guard compact && compactResultVisible && state.phase == .completed else { return }
+        if hovering {
+            compactResultDismissTask?.cancel()
+            compactResultDismissTask = nil
+        } else {
+            scheduleCompactResultAutoDismiss(afterSeconds: 2.0)
+        }
+    }
+
+    private func scheduleCompactResultAutoDismiss(afterSeconds seconds: Double) {
+        compactResultDismissTask?.cancel()
+        compactResultDismissTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(Int(seconds * 1000)))
+            guard let self, !Task.isCancelled else { return }
+            guard self.compact, self.compactResultVisible, !self.compactResultHovering,
+                  self.state.phase == .completed, !self.isWorking else { return }
+            self.dismissCompactResult(resetState: true)
+        }
+    }
+
+    private func handleTaskFinished() {
+        guard !state.isActive, state.hasResult else { return }
+        let succeeded = (state.phase == .completed)
+
+        if playCompletionSound {
+            CompletionSound.play(success: succeeded)
+        }
+        if succeeded {
+            overlay.showCompletionCheckmark()
+        }
+
+        if compact {
+            if state.phase == .suspended {
+                // Watchdog called for human intervention: expand panel so the user sees the reason
+                // and can click "继续执行" or enter guidance right away.
+                compactResultVisible = false
+                compact = false
+            } else {
+                // Option A: stay in the compact top Dynamic Island as a sleek result capsule
+                // instead of exploding the 560×300 panel over the workspace.
+                compactResultVisible = true
+                if succeeded && !compactResultHovering {
+                    scheduleCompactResultAutoDismiss(afterSeconds: 4.5)
+                }
+            }
+        }
+    }
+
+    /// Copies the structured execution trajectory (plus raw `last-run.log` if present)
+    /// to the system clipboard for easy debugging and reproduction.
+    func copyExecutionTrace() {
+        var lines: [String] = []
+        lines.append("=== OhMyDive 执行轨迹 ===")
+        lines.append("目标：\(taskTitle)")
+        lines.append("模式：\(mode.rawValue) | 策略：\(decisionMode.rawValue) | 后台校验：\(reflectMode.rawValue)")
+        lines.append("结果：\(state.message)")
+        if let board = state.progressBoard, !board.compactBanner.isEmpty {
+            lines.append("进度板：\(board.compactBanner)")
+        }
+        if !state.timing.summaryLine.isEmpty {
+            lines.append("耗时：\(state.timing.summaryLine)")
+        }
+        if state.totalTokens > 0 {
+            lines.append("Tokens：\(state.totalTokens)")
+        }
+        if !state.history.isEmpty {
+            lines.append("")
+            lines.append("--- 步骤轨迹 (\(state.history.count)) ---")
+            for item in state.history {
+                var meta: [String] = []
+                if let path = item.path { meta.append(path.rawValue) }
+                if let ms = item.latencyMs, ms > 0 { meta.append("决策\(ms)ms") }
+                if let w = item.waitMs, let e = item.executeMs, (w > 0 || e > 0) {
+                    meta.append("等\(w)/执\(e)ms")
+                }
+                let metaPart = meta.isEmpty ? "" : " [\(meta.joined(separator: " · "))]"
+                let thoughtPart = (!item.thought.isEmpty && item.thought != item.summary) ? " — \(item.thought)" : ""
+                lines.append("#\(item.index) \(item.summary)\(metaPart)\(thoughtPart)")
+            }
+        }
+        let logURL = RunLogger.defaultLogURL()
+        if let rawLog = try? String(contentsOf: logURL, encoding: .utf8),
+           !rawLog.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            lines.append("")
+            lines.append("--- 原始运行日志 ---")
+            lines.append(rawLog.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(lines.joined(separator: "\n"), forType: .string)
+    }
+
+    func submit() {
+        let trimmed = promptText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+
+        if LocalCommand.isStop(trimmed) {
+            stop()
+            promptText = ""
+            return
+        }
+        submitGoal(trimmed, keepConversation: !conversationTurns.isEmpty)
+    }
+
+    /// Submits a multi-turn follow-up or mid-task modification from the inline bar.
+    /// If a task is currently running, immediately aborts it and its in-flight LLM requests,
+    /// then starts the new instruction with full prior context.
+    func submitFollowUp() {
+        let trimmed = followUpText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        followUpText = ""
+
+        if LocalCommand.isStop(trimmed) {
+            stop(reason: "已按指令停止当前任务")
+            return
+        }
+        promptText = trimmed
+        submitGoal(trimmed, keepConversation: true)
+    }
+
+    /// Resumes a task suspended by the progress watchdog while keeping the pinned progress board
+    /// and conversation context intact.
+    func resumeSuspendedTask() {
+        guard !isWorking else { return }
+        let baseGoal = taskTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resumePrompt = baseGoal.isEmpty
+            ? "我已处理当前界面问题，请基于最新画面和置顶进度板继续完成任务"
+            : "我已处理当前界面问题，请基于最新画面和置顶进度板继续完成原目标：\(baseGoal)"
+        submitGoal(resumePrompt, keepConversation: true)
+    }
+
+    private func submitGoal(_ trimmed: String, keepConversation: Bool) {
+        let wasWorking = isWorking
+        let previousTask = activeTask
+        let previousActions = state.history.map(\.summary)
+        let previousMessage = state.message
+
+        if !keepConversation && !wasWorking {
+            conversation.reset()
+            sharedContextThread = ContextThread(contextWindow: 128_000)
+        }
+
+        if wasWorking {
+            // 1. Immediately abort all in-flight LLM HTTP/SSE & slow-reflection requests.
+            engine.cancelInFlightLLM(reason: "mid_task_modify")
+            // 2. Unblock any pending confirmation/guide continuations and cancel the old Task.
+            resolvePendingContinuationsOnStop()
+            if let oldID = state.activeID {
+                state.receive(.interrupted("中途修改任务，已停止旧任务"), from: oldID)
+            }
+            previousTask?.cancel()
+            activeTask = nil
+        }
+
+        let plan = conversation.beginTurn(
+            goal: trimmed,
+            mode: mode,
+            wasWorking: wasWorking,
+            previousActions: previousActions,
+            previousMessage: previousMessage
+        )
+        conversationTurns = conversation.turns
+        let runGen = plan.generation
+        activeTaskGeneration = runGen
+
+        showSettings = false
+        showHistory = false
+        compactResultDismissTask?.cancel()
+        compactResultDismissTask = nil
+        compactResultVisible = false
+        refreshPermissions()
+        taskTitle = trimmed
+
+        let startMessage = plan.turn.kind == .steer
+            ? "已停掉旧任务，正切换到新指令…"
+            : (plan.turn.kind == .followUp ? "正在结合前文继续执行（第 \(plan.turn.index) 轮）…" : "正在准备任务…")
+        guard let taskID = state.start(maxSteps: maxSteps ?? 0, message: startMessage) else { return }
+
+        let config = EngineConfig(
+            policy: TaskPolicy(
+                mode: mode,
+                decisionMode: decisionMode,
+                reflectMode: reflectMode,
+                useComputerMemory: useComputerMemory,
+                maxSteps: maxSteps
+            ),
+            capture: MacCaptureSettings(
+                changeRatioThreshold: max(0.005, changeThresholdPercent / 100.0),
+                captureScope: captureScope,
+                lastExternalPID: lastExternalPID
+            )
+        )
+
+        activeTask = Task { [weak self] in
+            guard let self else { return }
+            if let previousTask {
+                // Wait for the cancelled task's defer (capture stream stop + thread commit) to unwind cleanly
+                // before opening a new ScreenChangeStream. Because in-flight LLM tasks are already aborted,
+                // this settles in ~10–40ms.
+                await previousTask.value
+            }
+            guard !Task.isCancelled, self.activeTaskGeneration == runGen else { return }
+
+            let startingThread = keepConversation ? self.sharedContextThread : ContextThread(contextWindow: 128_000)
+
+            defer {
+                if self.activeTaskGeneration == runGen {
+                    let finalStatus: ConversationTurnStatus
+                    switch self.state.phase {
+                    case .completed: finalStatus = .completed
+                    case .interrupted, .suspended: finalStatus = .interrupted
+                    default: finalStatus = .failed
+                    }
+                    self.conversation.finishTurn(
+                        generation: runGen,
+                        status: finalStatus,
+                        outcome: self.state.message,
+                        executedActions: self.state.history.map(\.summary)
+                    )
+                    self.conversationTurns = self.conversation.turns
+                    self.voice.finish(self.state.message)
+                    self.activeTask = nil
+                    self.resolvePendingContinuationsOnStop()
+                    self.refreshMemory()
+                    self.handleTaskFinished()
+                }
+            }
+
+            do {
+                try await engine.run(
+                    goal: trimmed,
+                    apiKey: ModelCredentials.apiKey,
+                    config: config,
+                    priorConversationContext: plan.priorContextForModel,
+                    initialContextThread: startingThread,
+                    onContextThreadUpdate: { [weak self] updated in
+                        guard let self, self.activeTaskGeneration == runGen || self.conversation.turns.contains(where: { $0.generation == runGen }) else { return }
+                        self.sharedContextThread = updated
+                    },
+                    logger: RunLogger(fileURL: Conversation.replayPath == nil ? RunLogger.defaultLogURL() : nil),
+                    emit: { [weak self] event in
+                        guard let self, self.activeTaskGeneration == runGen, self.state.activeID == taskID else { return }
+                        self.state.receive(event, from: taskID)
+                        switch event {
+                        case .guiding, .requestConfirmation, .acting, .observing: self.voice.progress(self.state)
+                        default: break
+                        }
+                    },
+                    setCompact: { [weak self] folded in
+                        guard let self, self.activeTaskGeneration == runGen else { return }
+                        self.compact = folded
+                    },
+                    confirm: { [weak self] request in
+                        guard let self else { return false }
+                        self.compact = false
+                        return await withTaskCancellationHandler {
+                            await withCheckedContinuation { cont in
+                                if Task.isCancelled {
+                                    cont.resume(returning: false)
+                                } else {
+                                    self.confirmationContinuation = cont
+                                }
+                            }
+                        } onCancel: {
+                            Task { @MainActor in
+                                self.rejectPendingAction()
+                            }
+                        }
+                    },
+                    waitForGuideAdvance: { [weak self] in
+                        guard let self else { return }
+                        await withTaskCancellationHandler {
+                            await withCheckedContinuation { cont in
+                                if Task.isCancelled {
+                                    cont.resume()
+                                } else {
+                                    self.guideAdvanceContinuation = cont
+                                }
+                            }
+                        } onCancel: {
+                            Task { @MainActor in
+                                self.advanceGuideStep()
+                            }
+                        }
+                    },
+                    onTakeover: { [weak self] reason in
+                        guard let self, self.activeTaskGeneration == runGen else { return }
+                        self.stop(reason: reason)
+                    }
+                )
+            } catch is CancellationError {
+                guard self.activeTaskGeneration == runGen else { return }
+                RunLogger.appendLine("INTERRUPTED 任务已停止")
+                state.receive(.interrupted("任务已停止"), from: taskID)
+            } catch let interrupt as UserInterruption {
+                guard self.activeTaskGeneration == runGen else { return }
+                RunLogger.appendLine("INTERRUPTED \(interrupt.localizedDescription)")
+                state.receive(.interrupted(interrupt.localizedDescription), from: taskID)
+            } catch {
+                guard self.activeTaskGeneration == runGen else { return }
+                RunLogger.appendLine("FAILED \(error.localizedDescription)")
+                state.receive(.failed(error.localizedDescription), from: taskID)
+            }
+        }
+    }
+
+    func approvePendingAction() {
+        let cont = confirmationContinuation
+        confirmationContinuation = nil
+        cont?.resume(returning: true)
+    }
+
+    func rejectPendingAction() {
+        let cont = confirmationContinuation
+        confirmationContinuation = nil
+        cont?.resume(returning: false)
+    }
+
+    func advanceGuideStep() {
+        let cont = guideAdvanceContinuation
+        guideAdvanceContinuation = nil
+        cont?.resume()
+    }
+
+    func stop(reason: String = "已停止后续操作，已完成的步骤会保留", expandPanel: Bool = false) {
+        engine.cancelInFlightLLM(reason: reason)
+        resolvePendingContinuationsOnStop()
+        let actions = state.history.map(\.summary)
+        if let id = state.activeID {
+            state.receive(.interrupted(reason), from: id)
+        }
+        activeTaskGeneration = conversation.interruptCurrent(reason: reason, executedActions: actions)
+        conversationTurns = conversation.turns
+        activeTask?.cancel()
+        activeTask = nil
+        voice.finish(reason)
+        if expandPanel {
+            expandCompactResult()
+        }
+    }
+
+    private func resolvePendingContinuationsOnStop() {
+        if let cont = confirmationContinuation {
+            confirmationContinuation = nil
+            cont.resume(returning: false)
+        }
+        if let cont = guideAdvanceContinuation {
+            guideAdvanceContinuation = nil
+            cont.resume()
+        }
+    }
+}
+
+/// Subtle macOS system sound cue played on task completion/interruption.
+@MainActor
+private enum CompletionSound {
+    static func play(success: Bool) {
+        let name = NSSound.Name(success ? "Glass" : "Tink")
+        guard let template = NSSound(named: name),
+              let sound = template.copy() as? NSSound else { return }
+        sound.volume = success ? 0.30 : 0.25
+        sound.play()
+    }
+}
