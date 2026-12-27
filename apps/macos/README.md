@@ -31,7 +31,7 @@ swift build -c release
 # 2. Optional: Python voice runtime tests (requires configured voice venv)
 ./scripts/check-voice.sh
 
-# 3. Run locally with API key from environment (or configure in macOS Keychain via Settings)
+# 3. Run locally with API key from the environment
 export DEEPSEEK_API_KEY="your-api-key"
 swift run SkyDive
 
