@@ -110,15 +110,27 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
         session.phone.onStopRequest = { [weak self] in
             self?.session.stop(reason: "已在 iPhone 窗口停止任务", expandPanel: true)
         }
+        session.onFocusPhoneWindow = { [weak self] in
+            guard let self else { return }
+            self.phoneWindow?.bringToFront(beside: self.panel?.frame)
+        }
+        session.onFocusMainPanel = { [weak self] in
+            guard let self, let panel = self.panel else { return }
+            panel.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+        }
         targetObserver = session.$target.removeDuplicates().sink { [weak self] target in
             guard let self else { return }
             switch target {
             case .phone:
-                let window = phoneWindow ?? PhoneWindowController(phone: session.phone) { [weak self] in
-                    self?.session.target = .mac
-                }
+                let window = phoneWindow ?? PhoneWindowController(
+                    phone: session.phone,
+                    onClose: { [weak self] in self?.session.target = .mac },
+                    onFocusPanel: { [weak self] in self?.session.focusMainPanel() },
+                    onUseGuide: { [weak self] in self?.session.switchToPhoneGuide() }
+                )
                 phoneWindow = window
-                window.show()
+                window.show(beside: panel?.frame)
             case .mac:
                 phoneWindow?.hide()
             }

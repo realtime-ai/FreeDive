@@ -7,18 +7,44 @@ import SwiftUI
 final class PhoneWindowController: NSObject, NSWindowDelegate {
     private let phone: PhoneSession
     private let onClose: () -> Void
+    private let onFocusPanel: () -> Void
+    private let onUseGuide: () -> Void
     private var window: NSWindow?
+    private var hasPositionedOnce = false
 
-    init(phone: PhoneSession, onClose: @escaping () -> Void) {
+    init(
+        phone: PhoneSession,
+        onClose: @escaping () -> Void,
+        onFocusPanel: @escaping () -> Void = {},
+        onUseGuide: @escaping () -> Void = {}
+    ) {
         self.phone = phone
         self.onClose = onClose
+        self.onFocusPanel = onFocusPanel
+        self.onUseGuide = onUseGuide
     }
 
-    func show() {
+    func show(beside panelFrame: NSRect? = nil) {
         phone.open()
-        let window = window ?? makeWindow()
+        let window = window ?? makeWindow(beside: panelFrame)
         self.window = window
+        if !hasPositionedOnce, let panelFrame {
+            position(window, beside: panelFrame)
+            hasPositionedOnce = true
+        }
+        // Keep the side iPhone viewport visible without ripping text-entry focus if the user is still typing.
+        window.orderFront(nil)
+    }
+
+    func bringToFront(beside panelFrame: NSRect? = nil) {
+        guard let window else {
+            show(beside: panelFrame)
+            self.window?.makeKeyAndOrderFront(nil)
+            return
+        }
+        window.deminiaturize(nil)
         window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
     }
 
     func hide() {
@@ -26,22 +52,58 @@ final class PhoneWindowController: NSObject, NSWindowDelegate {
         window?.orderOut(nil)
     }
 
-    private func makeWindow() -> NSWindow {
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 372, height: 820),
-                              styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
-        window.title = "iPhone"
+    private func makeWindow(beside panelFrame: NSRect?) -> NSWindow {
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 380, height: 832),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+            backing: .buffered,
+            defer: false
+        )
+        window.title = "OhMyDive · iPhone"
+        window.titleVisibility = .hidden
+        window.titlebarAppearsTransparent = true
+        window.isMovableByWindowBackground = true
         window.isReleasedWhenClosed = false
-        window.contentMinSize = NSSize(width: 300, height: 480)
-        window.contentView = NSHostingView(rootView: PhoneWindowView(phone: phone))
+        window.contentMinSize = NSSize(width: 312, height: 520)
+        window.contentView = NSHostingView(
+            rootView: PhoneWindowView(
+                phone: phone,
+                onSwitchToMac: onClose,
+                onFocusPanel: onFocusPanel,
+                onUseGuide: onUseGuide
+            )
+        )
         window.delegate = self
-        // Beside the panel, which sits at the top in the middle.
-        if let visible = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame {
-            let height = min(window.frame.height, visible.height - 24)
-            window.setFrame(NSRect(x: visible.maxX - window.frame.width - 24, y: visible.maxY - height - 12,
-                                   width: window.frame.width, height: height), display: false)
+        if !window.setFrameUsingName("OhMyDivePhone") {
+            position(window, beside: panelFrame)
         }
+        hasPositionedOnce = true
         window.setFrameAutosaveName("OhMyDivePhone")
         return window
+    }
+
+    private func position(_ window: NSWindow, beside panelFrame: NSRect?) {
+        let screen = panelFrame.flatMap { frame in
+            NSScreen.screens.first { $0.frame.intersects(frame) }
+        } ?? NSScreen.main ?? NSScreen.screens.first
+        guard let visible = screen?.visibleFrame else { return }
+
+        let width = window.frame.width
+        let height = min(window.frame.height, visible.height - 24)
+        let y = visible.maxY - height - 12
+        let x: CGFloat
+        if let panelFrame {
+            let rightCandidate = panelFrame.maxX + 16
+            if rightCandidate + width <= visible.maxX - 12 {
+                x = rightCandidate
+            } else {
+                let leftCandidate = panelFrame.minX - width - 16
+                x = leftCandidate >= visible.minX + 12 ? leftCandidate : (visible.maxX - width - 16)
+            }
+        } else {
+            x = visible.maxX - width - 24
+        }
+        window.setFrame(NSRect(x: x, y: y, width: width, height: height), display: false)
     }
 
     func windowShouldClose(_ sender: NSWindow) -> Bool {
@@ -52,37 +114,107 @@ final class PhoneWindowController: NSObject, NSWindowDelegate {
 
 struct PhoneWindowView: View {
     @ObservedObject var phone: PhoneSession
+    var onSwitchToMac: () -> Void = {}
+    var onFocusPanel: () -> Void = {}
+    var onUseGuide: () -> Void = {}
+
+    private let brandBlue = Color(red: 0.12, green: 0.40, blue: 0.94)
+    private let brandCyan = Color(red: 0.24, green: 0.80, blue: 1.0)
 
     var body: some View {
         VStack(spacing: 10) {
-            statusLine
+            topBar
             screen
             bottomBar
         }
-        .padding(12)
+        .padding(.horizontal, 14)
+        .padding(.top, 34)
+        .padding(.bottom, 14)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(Color(nsColor: .windowBackgroundColor))
+        .background(PhoneWindowBackdrop(brandCyan: brandCyan))
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             phone.appBecameActive()
         }
     }
 
-    private var statusLine: some View {
-        HStack(spacing: 6) {
-            Circle().fill(statusColor).frame(width: 7, height: 7)
-            Text(phone.agentIsWaiting ? "你正在操作，AI 已暂停" : (phone.agentIsActive ? "AI 正在使用 iPhone · 按两次 Esc 停止" : phone.status.line))
-                .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-                .truncationMode(.middle)
+    private var topBar: some View {
+        HStack(spacing: 8) {
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(statusColor)
+                    .frame(width: 7, height: 7)
+                Text(headerTitle)
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Text(capabilityBadge)
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(statusColor.opacity(0.14), in: Capsule())
+                    .foregroundStyle(statusColor)
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 10)
+            .frame(height: 28)
+            .background(Color.primary.opacity(0.055), in: Capsule())
+
+            Spacer(minLength: 4)
+
+            Button(action: onFocusPanel) {
+                Image(systemName: "command")
+                    .font(.system(size: 11, weight: .semibold))
+                    .frame(width: 26, height: 26)
+                    .background(Color.primary.opacity(0.06), in: Circle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("聚焦 OhMyDive 主面板")
+            .help("回到 OhMyDive 任务面板")
+
+            Button(action: onSwitchToMac) {
+                Label("回 Mac", systemImage: "macwindow")
+                    .font(.system(size: 11, weight: .medium))
+                    .padding(.horizontal, 8)
+                    .frame(height: 26)
+                    .background(Color.primary.opacity(0.06), in: Capsule())
+            }
+            .buttonStyle(.plain)
+            .disabled(phone.agentIsActive)
+            .opacity(phone.agentIsActive ? 0.45 : 1)
+            .help("关闭 iPhone 窗口并切回控制 Mac")
         }
-        .frame(maxWidth: .infinity)
+    }
+
+    private var headerTitle: String {
+        let name = phone.status.device?.name.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return name.isEmpty ? "iPhone" : name
+    }
+
+    private var capabilityBadge: String {
+        if phone.agentIsActive { return phone.agentIsWaiting ? "人工接管" : "AI 控制中" }
+        if phone.target != nil { return "屏幕指引" }
+        if phone.status.canTouch { return "可操作" }
+        if phone.status.hasPicture { return "仅可查看" }
+        if phone.status.capture == .reconnecting { return "重连中" }
+        return "待连接"
     }
 
     private var statusColor: Color {
-        if phone.agentIsActive { return phone.agentIsWaiting ? .orange : .blue }
+        if phone.agentIsActive { return phone.agentIsWaiting ? .orange : brandBlue }
+        if phone.target != nil { return brandBlue }
         if phone.status.canTouch { return .green }
         return phone.status.hasPicture ? .orange : .secondary
+    }
+
+    private var activeBorderColor: Color {
+        if phone.agentIsActive { return phone.agentIsWaiting ? .orange : brandBlue }
+        if phone.target != nil { return brandBlue.opacity(0.85) }
+        return Color.primary.opacity(0.16)
+    }
+
+    private var activeBorderWidth: CGFloat {
+        (phone.agentIsActive || phone.target != nil) ? 3 : 1
     }
 
     // MARK: Picture
@@ -98,11 +230,16 @@ struct PhoneWindowView: View {
                     .frame(width: shown.width, height: shown.height)
                     .overlay {
                         RoundedRectangle(cornerRadius: radius, style: .continuous)
-                            .strokeBorder(phone.agentIsActive ? Color.blue : Color.primary.opacity(0.18),
-                                          lineWidth: phone.agentIsActive ? 3 : 1)
+                            .strokeBorder(activeBorderColor, lineWidth: activeBorderWidth)
                             .allowsHitTesting(false)
                     }
+                    .shadow(
+                        color: phone.agentIsActive ? activeBorderColor.opacity(0.28) : Color.black.opacity(0.16),
+                        radius: phone.agentIsActive ? 14 : 10,
+                        y: 4
+                    )
                     .opacity(phone.status.hasPicture ? 1 : 0.45)
+                    .overlay(alignment: .top) { activeBanner.padding(.top, 10) }
                     .overlay(alignment: .bottom) { notes.padding(12) }
                     .position(x: space.size.width / 2, y: space.size.height / 2)
             }
@@ -110,15 +247,43 @@ struct PhoneWindowView: View {
             VStack {
                 Spacer()
                 if let card = phone.status.card {
-                    PhoneSetupCardView(card: card, phone: phone)
+                    PhoneSetupCardView(card: card, phone: phone, onUseGuide: onUseGuide)
                 } else {
                     ProgressView()
-                    Text(phone.status.line).font(.callout).foregroundStyle(.secondary).padding(.top, 8)
+                        .controlSize(.regular)
+                    Text(phone.status.line)
+                        .font(.callout.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .padding(.top, 10)
                 }
                 Spacer()
             }
             .frame(maxWidth: .infinity)
-            .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 28, style: .continuous))
+            .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 28, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 28, style: .continuous)
+                    .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
+            )
+        }
+    }
+
+    @ViewBuilder
+    private var activeBanner: some View {
+        if phone.agentIsActive {
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(phone.agentIsWaiting ? Color.orange : brandCyan)
+                    .frame(width: 6.5, height: 6.5)
+                Text(phone.agentIsWaiting ? "你正在操作，AI 已暂停" : "AI 正在操作 · 点击即接管 · 双击 Esc 停止")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.white)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .background(Color.black.opacity(0.74), in: Capsule())
+            .overlay(Capsule().strokeBorder((phone.agentIsWaiting ? Color.orange : brandCyan).opacity(0.55), lineWidth: 0.9))
+            .shadow(color: .black.opacity(0.25), radius: 6, y: 2)
+            .allowsHitTesting(false)
         }
     }
 
@@ -129,14 +294,21 @@ struct PhoneWindowView: View {
             if let hint = phone.hint {
                 Text(hint)
                     .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(.white)
                     .padding(.horizontal, 12)
                     .padding(.vertical, 7)
-                    .background(.regularMaterial, in: Capsule())
+                    .background(Color.black.opacity(0.74), in: Capsule())
                     .allowsHitTesting(false)
             }
-            if let card = phone.status.card {
-                PhoneSetupCardView(card: card, phone: phone)
-                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            // Hide touch-setup cards while Screen Guidance is actively highlighting a target.
+            if let card = phone.status.card, phone.target == nil {
+                PhoneSetupCardView(card: card, phone: phone, onUseGuide: onUseGuide)
+                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 18, style: .continuous)
+                            .strokeBorder(.white.opacity(0.24), lineWidth: 0.8)
+                    )
+                    .shadow(color: .black.opacity(0.18), radius: 12, y: 4)
             }
         }
     }
@@ -144,12 +316,21 @@ struct PhoneWindowView: View {
     // MARK: Buttons
 
     private var bottomBar: some View {
-        HStack(spacing: 8) {
-            button("主屏幕", icon: "house", .home, help: "回到主屏幕（⇧⌘H）")
-            button("App 切换", icon: "square.stack", .appSwitcher, help: "打开 App 切换（⇧⌘A）")
-            button("锁屏", icon: "lock", .lock, help: "锁定或点亮屏幕（⇧⌘L）")
+        VStack(spacing: 6) {
+            HStack(spacing: 8) {
+                button("主屏幕", icon: "house", .home, help: "回到主屏幕（⇧⌘H）")
+                button("App 切换", icon: "square.stack", .appSwitcher, help: "打开 App 切换（⇧⌘A）")
+                button("锁屏", icon: "lock", .lock, help: "锁定或点亮屏幕（⇧⌘L）")
+            }
+            .disabled(!phone.status.canTouch)
+
+            if phone.status.canTouch && !phone.agentIsActive {
+                Text("直接用鼠标点按/滑动或打字 · ⌘V 粘贴 · ⇧⌘H 主屏幕")
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
         }
-        .disabled(!phone.status.canTouch)
     }
 
     private func button(_ title: String, icon: String, _ button: PhoneButton, help: String) -> some View {
@@ -157,13 +338,37 @@ struct PhoneWindowView: View {
             Label(title, systemImage: icon)
                 .font(.system(size: 12, weight: .medium))
                 .frame(maxWidth: .infinity)
-                .frame(height: 30)
-                .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                .frame(height: 32)
+                .background(Color.primary.opacity(0.065), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(Color.primary.opacity(0.07), lineWidth: 0.6)
+                )
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .opacity(phone.status.canTouch ? 1 : 0.4)
+        .opacity(phone.status.canTouch ? 1 : 0.42)
         .help(help)
+    }
+}
+
+private struct PhoneWindowBackdrop: View {
+    let brandCyan: Color
+
+    var body: some View {
+        ZStack {
+            Rectangle().fill(.regularMaterial)
+            LinearGradient(
+                colors: [
+                    brandCyan.opacity(0.06),
+                    Color.clear,
+                    Color(red: 0.36, green: 0.24, blue: 0.92).opacity(0.05)
+                ],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+        }
+        .ignoresSafeArea()
     }
 }
 
@@ -171,23 +376,69 @@ struct PhoneWindowView: View {
 struct PhoneSetupCardView: View {
     let card: PhoneSetupCard
     let phone: PhoneSession
+    var onUseGuide: () -> Void = {}
+
+    private let brandBlue = Color(red: 0.12, green: 0.40, blue: 0.94)
 
     var body: some View {
-        VStack(spacing: 9) {
-            Image(systemName: icon).font(.system(size: 24)).foregroundStyle(.blue)
-            Text(title).font(.system(size: 14, weight: .semibold)).multilineTextAlignment(.center)
+        VStack(spacing: 10) {
+            stageIndicator
+            Image(systemName: icon)
+                .font(.system(size: 24, weight: .semibold))
+                .foregroundStyle(brandBlue)
+                .frame(width: 44, height: 44)
+                .background(brandBlue.opacity(0.11), in: Circle())
+            Text(title)
+                .font(.system(size: 14, weight: .semibold))
+                .multilineTextAlignment(.center)
             Text(detail)
                 .font(.system(size: 12))
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.leading)
                 .fixedSize(horizontal: false, vertical: true)
-            if card == .installingImage { ProgressView().controlSize(.small) }
-            if let action {
-                Button(action.0, action: action.1).buttonStyle(.borderedProminent).controlSize(.regular)
+            if card == .installingImage {
+                ProgressView().controlSize(.small)
+            }
+            HStack(spacing: 8) {
+                if let action {
+                    Button(action.0, action: action.1)
+                        .buttonStyle(.borderedProminent)
+                        .tint(brandBlue)
+                        .controlSize(.regular)
+                }
+                if card.supportsGuideFallback && phone.status.hasPicture && card != .installingImage {
+                    Button("先用屏幕指引", action: onUseGuide)
+                        .buttonStyle(.bordered)
+                        .controlSize(.regular)
+                }
             }
         }
         .padding(16)
-        .frame(maxWidth: 300)
+        .frame(maxWidth: 312)
+    }
+
+    private var stageIndicator: some View {
+        HStack(spacing: 6) {
+            ForEach(PhoneSetupStage.allCases, id: \.rawValue) { stage in
+                let completed = stage.rawValue < card.stage.rawValue
+                let current = stage == card.stage
+                HStack(spacing: 3) {
+                    Image(systemName: completed ? "checkmark.circle.fill" : "\(stage.rawValue).circle.fill")
+                        .font(.system(size: 10.5, weight: .semibold))
+                    Text(stage.title)
+                        .font(.system(size: 10.5, weight: current ? .semibold : .medium))
+                }
+                .foregroundStyle(completed ? Color.green : (current ? brandBlue : Color.secondary.opacity(0.65)))
+                if stage != .touch {
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 8, weight: .bold))
+                        .foregroundStyle(.secondary.opacity(0.4))
+                }
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 4)
+        .background(Color.primary.opacity(0.05), in: Capsule())
     }
 
     private var icon: String {

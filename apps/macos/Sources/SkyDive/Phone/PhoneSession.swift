@@ -1,6 +1,7 @@
 import AppKit
 import AVFoundation
 import DiveCore
+import os
 import SwiftUI
 
 /// Runs on the main thread, in the order of the calls.
@@ -41,6 +42,8 @@ final class PhoneSession: ObservableObject {
     private var isOpen = false
     /// Tells callbacks of an earlier opening apart.
     private var opening = 0
+    // The frame queue keeps delivering during shutdown. Invalidate its opening before clearing.
+    private let frameOpening = OSAllocatedUnfairLock<Int?>(initialState: nil)
     private var helper: PhoneHelperClient?
     private var capture: PhoneCapture?
     private var devices: [PhoneDevice] = []
@@ -79,6 +82,7 @@ final class PhoneSession: ObservableObject {
         guard !isOpen else { return }
         isOpen = true
         opening += 1
+        frameOpening.withLock { [opening] in $0 = opening }
         status = PhoneStatus()
         status.hasLocalImage = PhoneDeveloperImage.local() != nil
         startHelper()
@@ -91,6 +95,7 @@ final class PhoneSession: ObservableObject {
         endAgent()
         isOpen = false
         opening += 1
+        frameOpening.withLock { $0 = nil }
         retry?.cancel()
         helper?.stop()
         helper = nil
@@ -113,13 +118,13 @@ final class PhoneSession: ObservableObject {
         status.helper = .starting
         let helper = PhoneHelperClient(executable: executable)
         let opening = opening
-        helper.onEvent = { event in
+        helper.onEvent = { [weak self] event in
             onMain { [weak self] in
                 guard let self, self.opening == opening else { return }
                 self.handle(event)
             }
         }
-        helper.onExit = {
+        helper.onExit = { [weak self] in
             onMain { [weak self] in
                 guard let self, self.opening == opening else { return }
                 self.helperEnded()
@@ -231,9 +236,14 @@ final class PhoneSession: ObservableObject {
 
     private func makeCapture() -> PhoneCapture {
         let capture = PhoneCapture()
-        let (frames, opening) = (frames, opening)
-        capture.onFrame = { frames.show($0, at: $1) }
-        capture.onState = { state in
+        let (frames, opening, frameOpening) = (frames, opening, frameOpening)
+        capture.onFrame = { buffer, time in
+            frameOpening.withLockUnchecked { activeOpening in
+                guard activeOpening == opening else { return }
+                frames.show(buffer, at: time)
+            }
+        }
+        capture.onState = { [weak self] state in
             onMain { [weak self] in
                 guard let self, self.opening == opening else { return }
                 self.captureChanged(state)

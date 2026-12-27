@@ -92,6 +92,24 @@ final class SkyDiveSession: ObservableObject {
     }
     let phone = PhoneSession()
     private lazy var phoneEngine = PhoneAgentEngine(phone: phone)
+    var onFocusPhoneWindow: (() -> Void)?
+    var onFocusMainPanel: (() -> Void)?
+
+    func focusPhoneWindow() {
+        guard target == .phone else { return }
+        onFocusPhoneWindow?()
+    }
+
+    func focusMainPanel() {
+        compact = false
+        showSettings = false
+        onFocusMainPanel?()
+    }
+
+    func switchToPhoneGuide() {
+        mode = .guide
+        focusMainPanel()
+    }
 
     // Permissions (managed inline in panel settings + drag-to-authorize onboarding card)
     @Published var accessibilityTrusted = AXIsProcessTrusted()
@@ -430,7 +448,10 @@ final class SkyDiveSession: ObservableObject {
     var isWorking: Bool { activeTask != nil || state.isActive }
 
     var selectedWindowLabel: String {
-        if target == .phone { return "操作 iPhone" }
+        if target == .phone {
+            let name = phone.status.device?.name.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return name.isEmpty ? "操作 iPhone" : "iPhone · \(name)"
+        }
         switch captureScope {
         case .auto:
             return availableDisplays.count > 1 ? "自动跟随·多屏" : "自动跟随前台"
@@ -950,6 +971,9 @@ final class SkyDiveSession: ObservableObject {
         compactResultVisible = false
         refreshPermissions()
         taskTitle = trimmed
+        if target == .phone && ((mode == .act && !phone.status.canTouch) || (mode == .guide && !phone.status.hasPicture)) {
+            focusPhoneWindow()
+        }
 
         let startMessage = plan.turn.kind == .steer
             ? "已停掉旧任务，正切换到新指令…"

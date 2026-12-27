@@ -1,8 +1,9 @@
 import CoreGraphics
-import XCTest
+import Foundation
+import Testing
 @testable import DiveCore
 
-final class PhoneActionTests: XCTestCase {
+struct PhoneActionTests {
     private func screen(_ words: String...) -> PhoneScreenText {
         PhoneScreenText(words.enumerated().map { index, text in
             PhoneTextLine(text: text, box: CGRect(x: 0.4, y: 0.1 + Double(index) * 0.1, width: 0.2, height: 0.04))
@@ -13,13 +14,13 @@ final class PhoneActionTests: XCTestCase {
 
     // MARK: Reading the answer
 
-    func testAnAnswer() {
+    @Test func testAnAnswer() {
         let plan = PhonePlan.parse("think 在主屏幕，先打开设置\nopen 设置")
-        XCTAssertEqual(plan.thought, "在主屏幕，先打开设置")
-        XCTAssertEqual(plan.actions, [.open("设置")])
+        #expect(plan.thought == "在主屏幕，先打开设置")
+        #expect(plan.actions == [.open("设置")])
     }
 
-    func testEveryAction() {
+    @Test func testEveryAction() {
         let cases: [(String, PhoneAction)] = [
             ("tap #3", .tap(.line(3))),
             ("tap 500 250", .tap(.point(CGPoint(x: 0.5, y: 0.25)))),
@@ -43,63 +44,63 @@ final class PhoneActionTests: XCTestCase {
             (#"done "已打开""#, .done("已打开")),
             ("fail 没有网络", .fail("没有网络")),
         ]
-        for (line, wanted) in cases { XCTAssertEqual(actions(line), [wanted], line) }
+        for (line, wanted) in cases { #expect(actions(line) == [wanted], "\(line)") }
         for line in ["tap", "tap #0", "tap 1200 3", "swipe", "drag 1 2 3", "type \"\"", "随便说说", ""] {
-            XCTAssertEqual(actions(line), [], line)
+            #expect(actions(line) == [], "\(line)")
         }
     }
 
-    func testOnlyTypingGoesOnWithoutANewLook() {
-        XCTAssertEqual(actions("tap #1\ntype \"a\"\nenter\ntap #2"), [.tap(.line(1)), .type("a"), .enter])
-        XCTAssertEqual(actions("tap #1\ntap #2"), [.tap(.line(1))])
-        XCTAssertEqual(actions("swipe up\ntype \"a\""), [.swipe(.up, at: nil)])
-        XCTAssertEqual(actions("done \"好\"\ntap #1"), [.done("好")])
-        XCTAssertEqual(actions("tap #1\n点击发送\nenter"), [.tap(.line(1))], "a gap in the chain ends it")
+    @Test func testOnlyTypingGoesOnWithoutANewLook() {
+        #expect(actions("tap #1\ntype \"a\"\nenter\ntap #2") == [.tap(.line(1)), .type("a"), .enter])
+        #expect(actions("tap #1\ntap #2") == [.tap(.line(1))])
+        #expect(actions("swipe up\ntype \"a\"") == [.swipe(.up, at: nil)])
+        #expect(actions("done \"好\"\ntap #1") == [.done("好")])
+        #expect(actions("tap #1\n点击发送\nenter") == [.tap(.line(1))], "a gap in the chain ends it")
     }
 
     // MARK: Reaching the phone
 
-    func testATapGoesToTheMiddleOfTheWords() throws {
+    @Test func testATapGoesToTheMiddleOfTheWords() throws {
         let screen = screen("设置", "通用")
-        guard case .tap(let x, let y)? = PhoneAction.tap(.line(2)).input(on: screen) else { return XCTFail("no tap") }
-        XCTAssertEqual(x, 0.5, accuracy: 1e-9)
-        XCTAssertEqual(y, 0.22, accuracy: 1e-9)
-        XCTAssertNil(PhoneAction.tap(.line(9)).input(on: screen))
+        guard case .tap(let x, let y)? = PhoneAction.tap(.line(2)).input(on: screen) else { Issue.record("no tap"); return }
+        #expect(abs(x - 0.5) <= 1e-9)
+        #expect(abs(y - 0.22) <= 1e-9)
+        #expect(PhoneAction.tap(.line(9)).input(on: screen) == nil)
     }
 
-    func testSwipesStayOffTheEdges() {
+    @Test func testSwipesStayOffTheEdges() {
         for direction in [PhoneAction.Direction.up, .down, .left, .right] {
             for place in [CGPoint(x: 0.5, y: 0.02), CGPoint(x: 0.5, y: 0.98), CGPoint(x: 0.02, y: 0.5)] {
                 guard case .swipe(let fromX, let fromY, let toX, let toY, _)?
-                        = PhoneAction.swipe(direction, at: .point(place)).input(on: screen()) else { return XCTFail("no swipe") }
+                        = PhoneAction.swipe(direction, at: .point(place)).input(on: screen()) else { Issue.record("no swipe"); return }
                 let along = direction == .up || direction == .down ? [fromY, toY] : [fromX, toX]
-                for value in along { XCTAssertTrue((0.0999...0.9001).contains(value), "\(direction) \(value)") }
-                XCTAssertGreaterThan(abs(along[0] - along[1]), 0.4)
+                for value in along { #expect((0.0999...0.9001).contains(value), "\(direction) \(value)") }
+                #expect(abs(along[0] - along[1]) > 0.4)
             }
         }
     }
 
-    func testTheHistoryDoesNotRepeatWhatWasTyped() {
-        XCTAssertFalse(PhoneAction.type("秘密内容").summary(on: screen()).contains("秘密"))
+    @Test func testTheHistoryDoesNotRepeatWhatWasTyped() {
+        #expect(!PhoneAction.type("秘密内容").summary(on: screen()).contains("秘密"))
     }
 
     // MARK: Words
 
-    func testWordsAreNumberedAsTheyAreRead() {
+    @Test func testWordsAreNumberedAsTheyAreRead() {
         let text = PhoneScreenText([
             PhoneTextLine(text: "右", box: CGRect(x: 0.6, y: 0.101, width: 0.1, height: 0.04)),
             PhoneTextLine(text: "下", box: CGRect(x: 0.1, y: 0.5, width: 0.1, height: 0.04)),
             PhoneTextLine(text: "左", box: CGRect(x: 0.1, y: 0.1, width: 0.1, height: 0.04)),
         ])
-        XCTAssertEqual(text.lines.map(\.text), ["左", "右", "下"])
-        XCTAssertTrue(text.prompt.hasPrefix("#1 \"左\" (150,120)"))
-        XCTAssertEqual(text.line(at: CGPoint(x: 0.12, y: 0.51))?.text, "下")
-        XCTAssertNil(text.line(at: CGPoint(x: 0.5, y: 0.8)))
+        #expect(text.lines.map(\.text) == ["左", "右", "下"])
+        #expect(text.prompt.hasPrefix("#1 \"左\" (150,120)"))
+        #expect(text.line(at: CGPoint(x: 0.12, y: 0.51))?.text == "下")
+        #expect(text.line(at: CGPoint(x: 0.5, y: 0.8)) == nil)
     }
 
-    func testTheSameWordsTwiceAreNoPlace() {
-        XCTAssertNil(screen("删除", "删除").find("删除"))
-        XCTAssertEqual(screen("Send", "x").find("send")?.text, "Send")
+    @Test func testTheSameWordsTwiceAreNoPlace() {
+        #expect(screen("删除", "删除").find("删除") == nil)
+        #expect(screen("Send", "x").find("send")?.text == "Send")
     }
 
     // MARK: Risk
@@ -110,62 +111,65 @@ final class PhoneActionTests: XCTestCase {
         }))
     }
 
-    func testWhatNeedsAYes() {
-        XCTAssertEqual(risk(1, "立即支付 ¥12"), .payment("立即支付 ¥12"))
-        XCTAssertEqual(risk(1, "删除"), .deletion("删除"))
-        XCTAssertEqual(risk(1, "发送"), .send("发送"))
-        XCTAssertEqual(risk(1, "Post"), .send("Post"))
-        XCTAssertEqual(risk(2, "要删除这张照片吗？", "确定"), .deletion("确定（删除）"))
-        XCTAssertEqual(risk(2, "向张三转账", "确认"), .payment("确认（转账）"))
+    @Test func testWhatNeedsAYes() {
+        #expect(risk(1, "立即支付 ¥12") == .payment("立即支付 ¥12"))
+        #expect(risk(1, "删除") == .deletion("删除"))
+        #expect(risk(1, "发送") == .send("发送"))
+        #expect(risk(1, "Post") == .send("Post"))
+        #expect(risk(2, "要删除这张照片吗？", "确定") == .deletion("确定（删除）"))
+        #expect(risk(2, "向张三转账", "确认") == .payment("确认（转账）"))
     }
 
-    func testWhatDoesNot() {
-        XCTAssertNil(risk(1, "设置"))
-        XCTAssertNil(risk(1, "Postcode"))
-        XCTAssertNil(risk(1, "如何在 iPhone 上找回不小心删除的照片和视频教程"))
-        XCTAssertNil(risk(2, "欢迎使用", "确定"))
-        XCTAssertNil(PhoneRisk.of(.swipe(.up, at: nil), on: screen("支付")))
-        XCTAssertNil(PhoneRisk.of(.type("你好"), on: screen("微信")))
+    @Test func testWhatDoesNot() {
+        #expect(risk(1, "设置") == nil)
+        #expect(risk(1, "Postcode") == nil)
+        #expect(risk(1, "如何在 iPhone 上找回不小心删除的照片和视频教程") == nil)
+        #expect(risk(2, "欢迎使用", "确定") == nil)
+        #expect(PhoneRisk.of(.swipe(.up, at: nil), on: screen("支付")) == nil)
+        #expect(PhoneRisk.of(.type("你好"), on: screen("微信")) == nil)
     }
 
-    func testSecretsAreForThePerson() throws {
+    @Test func testSecretsAreForThePerson() throws {
         for words in ["请输入密码", "短信验证码", "Enter Passcode"] {
             for action in [PhoneAction.type("1234"), .enter] {
-                XCTAssertTrue(try XCTUnwrap(PhoneRisk.of(action, on: screen(words))).isForPerson, words)
+                let risk = try #require(PhoneRisk.of(action, on: screen(words)))
+                #expect(risk.isForPerson, "\(words)")
             }
         }
     }
 
-    func testReturnSendsUnlessItSearches() {
-        XCTAssertEqual(PhoneRisk.of(.enter, on: screen("张三", "你好")), .send("回车"))
-        XCTAssertNil(PhoneRisk.of(.enter, on: screen("搜索", "取消")))
+    @Test func testReturnSendsUnlessItSearches() {
+        #expect(PhoneRisk.of(.enter, on: screen("张三", "你好")) == .send("回车"))
+        #expect(PhoneRisk.of(.enter, on: screen("搜索", "取消")) == nil)
     }
 
-    func testAPointIsCheckedByTheWordsUnderIt() {
+    @Test func testAPointIsCheckedByTheWordsUnderIt() {
         let action = PhoneAction.tap(.point(CGPoint(x: 0.41, y: 0.13)))
-        XCTAssertEqual(PhoneRisk.of(action, on: screen("确认付款")), .payment("确认付款"))
+        #expect(PhoneRisk.of(action, on: screen("确认付款")) == .payment("确认付款"))
         let elsewhere = PhoneAction.tap(.point(CGPoint(x: 0.5, y: 0.8)))
-        XCTAssertNotNil(PhoneRisk.of(elsewhere, on: screen("确认付款")), "a button without words on a page that pays")
-        XCTAssertNil(PhoneRisk.of(elsewhere, on: screen("天气")))
+        #expect(PhoneRisk.of(elsewhere, on: screen("确认付款")) != nil, "a button without words on a page that pays")
+        #expect(PhoneRisk.of(elsewhere, on: screen("天气")) == nil)
     }
 
     // MARK: Model
 
-    func testTheRequestHasTheScreenAndTheRules() throws {
+    @Test func testTheRequestHasTheScreenAndTheRules() throws {
         var thread = ContextThread(contextWindow: 128_000)
         thread.appendInstruction("打开设置")
         thread.appendScreenshot(jpeg: Data([1, 2, 3]))
-        let root = try XCTUnwrap(try JSONSerialization.jsonObject(with: PhonePrompt.payload(thread: thread, guide: false)) as? [String: Any])
-        let messages = try XCTUnwrap(root["messages"] as? [[String: Any]])
-        XCTAssertEqual(messages.count, 2)
-        XCTAssertTrue(try XCTUnwrap(messages[0]["content"] as? String).contains("handover"))
+        let data = try PhonePrompt.payload(thread: thread, guide: false)
+        let root = try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+        let messages = try #require(root["messages"] as? [[String: Any]])
+        #expect(messages.count == 2)
+        let content = try #require(messages[0]["content"] as? String)
+        #expect(content.contains("handover"))
     }
 
-    func testTheAnswerOfTheModel() throws {
+    @Test func testTheAnswerOfTheModel() throws {
         let data = Data(#"{"choices":[{"message":{"content":"home"}}],"usage":{"total_tokens":12}}"#.utf8)
         let answer = try PhonePrompt.answer(data)
-        XCTAssertEqual(answer.text, "home")
-        XCTAssertEqual(answer.tokens, 12)
-        XCTAssertThrowsError(try PhonePrompt.answer(Data("{}".utf8)))
+        #expect(answer.text == "home")
+        #expect(answer.tokens == 12)
+        #expect(throws: (any Error).self) { try PhonePrompt.answer(Data("{}".utf8)) }
     }
 }
