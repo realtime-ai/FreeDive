@@ -95,13 +95,16 @@ void publish_ui()
 void publish_status()
 {
     const auto st = ble::get_status();
-    char buf[400];
+    char buf[600];
     std::snprintf(
         buf, sizeof(buf),
         "{\"t\":\"status\",\"product\":\"OhMyDive-Click\",\"hw\":\"M5StopWatch-ESP32S3\",\"ui\":\"pocketjs\","
-        "\"ble_connected\":%s,\"ble_encrypted\":%s,\"hid_ready\":%s,\"gatt_sub\":%s,"
+        "\"ble_connected\":%s,\"ble_encrypted\":%s,\"hid_ready\":%s,"
+        "\"sub_touch\":%s,\"sub_kbd\":%s,\"sub_consumer\":%s,\"sub_mouse\":%s,\"gatt_sub\":%s,"
         "\"emergency_stopped\":%s,\"wifi\":false,\"battery\":%u,\"actions\":%lu,\"heap\":%u,\"psram\":%u,\"psram_total\":%u}",
         st.connected ? "true" : "false", st.encrypted ? "true" : "false", st.hid_ready ? "true" : "false",
+        st.sub_touch ? "true" : "false", st.sub_kbd ? "true" : "false",
+        st.sub_consumer ? "true" : "false", st.sub_mouse ? "true" : "false",
         st.gatt_subscribed ? "true" : "false", st.emergency_stopped ? "true" : "false",
         static_cast<unsigned>(g_battery.load()), static_cast<unsigned long>(st.actions_sent),
         static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),

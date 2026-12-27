@@ -27,7 +27,7 @@
 - 黄色 A 键只有在确认弹窗出现**之后**才按下的短按才算放行；急停会同时撤销待确认的请求。急停期间收到的确认请求会被拒绝（`emergency_stopped`）。
 - 按住 A + B 时显示 3 秒清除配对的进度。
 - **没有 Wi-Fi**：`wifi_config` 返回 `wifi_unsupported`，不保存任何内容。
-- `status` 回执多一个 `"ui":"pocketjs"` 字段。
+- `status` 回执多出 `"ui":"pocketjs"`、`psram`（外接内存剩余字节）和 `psram_total`。
 - 动态文字使用内置字库（约 2,700 个常用汉字）。生僻字显示为方框，emoji 会被去掉，过长的文字以 `…` 结尾。
 
 ## 编译
@@ -61,7 +61,7 @@ python3 scripts/device.py install --port /dev/cu.usbmodemXXXX \
 ```sh
 ./build.sh --assets-only && bun install
 bun run preview                                        # .build/preview/*.png
-python3 tools/render_assets.py NotoSansSC-Bold.otf     # 重新生成标题和图标（需要 Pillow）
+python3 tools/render_assets.py NotoSansSC-Bold.otf     # 重新生成 app/images 全部图片（需要 Pillow、NumPy）
 python3 tools/make_charset.py dict.txt                 # 重新生成字库字表
 ```
 
