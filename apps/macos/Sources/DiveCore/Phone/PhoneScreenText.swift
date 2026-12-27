@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 
 /// Words that stand next to each other in the picture. An iPhone offers its controls to no other device, so this is what

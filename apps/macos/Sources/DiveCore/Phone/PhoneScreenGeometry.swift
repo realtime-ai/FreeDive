@@ -1,6 +1,7 @@
 // Adapted from agent-mobile (https://github.com/francize/agent-mobile), MIT License,
 // Copyright (c) 2026 agent-mobile contributors. See THIRD_PARTY_NOTICES.md.
 
+import CoreGraphics
 import Foundation
 
 /// Where the phone picture sits in its view. The picture fills the rect, and the origin is top left.

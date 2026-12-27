@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 
 /// One thing the model wants done on the iPhone.
