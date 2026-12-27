@@ -25,3 +25,8 @@ OhMyDive includes, embeds, or builds upon the following third-party components a
    - Source: `francize/agent-mobile`, commit `ed328234ed24b460e38d1df376d010137b65b7ec`
    - License: MIT License (Copyright (c) 2026 agent-mobile contributors), full text in `apps/macos/PhoneHelper/LICENSE-agent-mobile`
    - Other Rust dependencies: listed with their versions in `apps/macos/PhoneHelper/Cargo.lock`.
+
+6. **PocketJS Experimental Dial (`firmware/esp32-stopwatch/experimental/pocketjs/`)**
+   - `@pocketjs/framework`, `@pocketjs/targets` (MIT and the licenses listed in those packages) and `solid-js` (MIT): installed at build time, not vendored.
+   - Noto Sans SC (SIL OFL 1.1, `app/fonts/NotoSansSC-OFL.txt`): the font is downloaded at build time; title images in `app/images/` are rendered from it.
+   - `app/fonts/charset.txt`: characters ranked with the word frequencies of `fxsjy/jieba` (MIT).

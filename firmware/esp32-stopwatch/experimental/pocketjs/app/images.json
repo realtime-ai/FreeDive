@@ -1,0 +1,80 @@
+{
+  "images/comet_run.png": {
+    "format": "indexed8",
+    "linear": true
+  },
+  "images/comet_wait.png": {
+    "format": "indexed8",
+    "linear": true
+  },
+  "images/glow_alert.png": {
+    "format": "indexed8",
+    "linear": true
+  },
+  "images/glow_ready.png": {
+    "format": "indexed8",
+    "linear": true
+  },
+  "images/glow_run.png": {
+    "format": "indexed8",
+    "linear": true
+  },
+  "images/glow_stop.png": {
+    "format": "indexed8",
+    "linear": true
+  },
+  "images/glow_wait.png": {
+    "format": "indexed8",
+    "linear": true
+  },
+  "images/icon_alert.png": {
+    "format": "indexed8"
+  },
+  "images/icon_ready.png": {
+    "format": "indexed8"
+  },
+  "images/icon_run.png": {
+    "format": "indexed8"
+  },
+  "images/icon_stop.png": {
+    "format": "indexed8"
+  },
+  "images/icon_wait.png": {
+    "format": "indexed8"
+  },
+  "images/orb_alert.png": {
+    "format": "indexed8",
+    "linear": true
+  },
+  "images/orb_ready.png": {
+    "format": "indexed8",
+    "linear": true
+  },
+  "images/orb_run.png": {
+    "format": "indexed8",
+    "linear": true
+  },
+  "images/orb_stop.png": {
+    "format": "indexed8",
+    "linear": true
+  },
+  "images/orb_wait.png": {
+    "format": "indexed8",
+    "linear": true
+  },
+  "images/title_alert.png": {
+    "format": "indexed8"
+  },
+  "images/title_ready.png": {
+    "format": "indexed8"
+  },
+  "images/title_run.png": {
+    "format": "indexed8"
+  },
+  "images/title_stop.png": {
+    "format": "indexed8"
+  },
+  "images/title_wait.png": {
+    "format": "indexed8"
+  }
+}

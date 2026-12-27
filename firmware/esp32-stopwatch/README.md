@@ -52,3 +52,7 @@ python3 scripts/device.py install --port /dev/cu.usbmodemXXXX --expected-mac AA:
 ```sh
 python3 scripts/device.py send --port /dev/cu.usbmodemXXXX '{"t":"tap","x":0.5,"y":0.5,"label":"中心测试"}'
 ```
+
+## 实验功能
+
+- [PocketJS 表盘 UI](experimental/pocketjs/README.md)：独立的实验固件，用 PocketJS 渲染更精细的表盘；默认不编译，不影响以上流程。
