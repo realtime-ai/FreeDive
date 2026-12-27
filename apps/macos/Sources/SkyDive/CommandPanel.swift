@@ -11,6 +11,8 @@ struct CommandPanel: View {
     @FocusState private var followUpFocused: Bool
     @State private var copiedTrace = false
     @State private var showHotwordsPopover = false
+    @State private var apiKeyDraft = ""
+    @State private var apiKeyFeedback: String?
 
     init(session: SkyDiveSession, resize: @escaping (CGSize) -> Void) {
         self.session = session
@@ -47,13 +49,20 @@ struct CommandPanel: View {
         (showVoiceInCompactIsland && (!compactVoiceCaption.isEmpty || session.isWorking)) ? 364 : 276
     }
 
+    private var voiceBannerText: String? {
+        if let failure = voiceModel.failure, !failure.isEmpty { return failure }
+        if let notice = voiceModel.notice, !notice.isEmpty { return notice }
+        return nil
+    }
+
     private var baseSize: CGSize {
         if isCompactResultCapsule { return CGSize(width: 444, height: 52) }
         if session.compact { return CGSize(width: compactIslandWidth, height: 44) }
-        if session.showSettings { return CGSize(width: 560, height: 548) }
-        if st.phase == .confirming { return CGSize(width: 560, height: 446) }
+        if session.showSettings { return CGSize(width: 560, height: 626) }
+        let voiceBannerExtra: CGFloat = (voiceBannerText != nil) ? 54 : 0
+        if st.phase == .confirming { return CGSize(width: 560, height: 446 + voiceBannerExtra) }
         if st.phase != .idle {
-            var h: CGFloat = 356
+            var h: CGFloat = 356 + voiceBannerExtra
             if session.conversationTurns.count > 1 { h += 28 }
             if st.plan != nil { h += 38 }
             if let board = st.progressBoard, (board.completedCount > 0 || !board.openIssues.isEmpty) { h += 34 }
@@ -61,8 +70,8 @@ struct CommandPanel: View {
             if session.showHistory { h += 152 }
             return CGSize(width: 560, height: h)
         }
-        if showPermissionCard || showRestartBanner { return CGSize(width: 560, height: 432) }
-        return CGSize(width: 560, height: 336)
+        if showPermissionCard || showRestartBanner { return CGSize(width: 560, height: 432 + voiceBannerExtra) }
+        return CGSize(width: 560, height: 336 + voiceBannerExtra)
     }
 
     var body: some View {
@@ -72,7 +81,10 @@ struct CommandPanel: View {
             } else {
                 VStack(alignment: .leading, spacing: 14) {
                     headerBar
-                    if session.voiceActive { CallStrip(model: session.voice.model) }
+                    if session.voiceActive { CallStrip(model: voiceModel) }
+                    if !session.showSettings, let err = voiceBannerText {
+                        voiceErrorBanner(err)
+                    }
                     if session.showSettings {
                         settingsPanel
                     } else if st.phase == .idle {
@@ -291,6 +303,8 @@ struct CommandPanel: View {
                     if session.showSettings {
                         session.refreshPermissions()
                         session.refreshMemory()
+                        session.refreshAPIKeyStatus()
+                        apiKeyFeedback = nil
                     }
                 } label: {
                     Image(systemName: session.showSettings ? "xmark" : "gearshape")
@@ -868,21 +882,61 @@ struct CommandPanel: View {
             .padding(12)
             .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 12))
 
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 8) {
+                    Image(systemName: "key.fill")
+                        .foregroundStyle(session.hasAPIKey ? .green : .orange)
+                    Text("DeepSeek API Key").font(.callout.weight(.medium))
+                    Text(session.apiKeyStatusText)
+                        .font(.caption2.weight(.semibold))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background((session.hasAPIKey ? Color.green : Color.orange).opacity(0.14), in: Capsule())
+                        .foregroundStyle(session.hasAPIKey ? .green : .orange)
+                    Spacer()
+                    if session.hasLocalSavedAPIKey {
+                        Button("清除本机 Key", role: .destructive) {
+                            session.clearSavedAPIKey()
+                            apiKeyDraft = ""
+                            apiKeyFeedback = "已清除本机保存的 Key"
+                        }
+                        .font(.caption)
+                    }
+                }
+                HStack(spacing: 8) {
+                    SecureField("粘贴 sk-...（仅保存在本机用户目录，不进代码仓库）", text: $apiKeyDraft)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.caption)
+                        .onSubmit { commitAPIKeyDraft() }
+                    Button("保存") { commitAPIKeyDraft() }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .disabled(apiKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+                if let feedback = apiKeyFeedback {
+                    Text(feedback)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .padding(12)
+            .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 12))
+
             HStack(spacing: 10) {
                 Image(systemName: "waveform").foregroundStyle(brandBlue)
                 VStack(alignment: .leading, spacing: 1) {
-                    Text("语音输入 · \(session.voice.model.asrEngineLabel)").font(.callout.weight(.medium)).lineLimit(1)
-                    Text(session.voice.model.ready ? "已预热 · \(session.voice.model.jevEngineLabel)" : (session.voice.model.isStarted ? session.voice.model.loading : "启动时后台预热模型"))
+                    Text("语音输入 · \(voiceModel.asrEngineLabel)").font(.callout.weight(.medium)).lineLimit(1)
+                    Text(voiceModel.ready ? "已预热 · \(voiceModel.jevEngineLabel)" : (voiceModel.failure ?? (voiceModel.isStarted ? voiceModel.loading : "启动时后台预热模型")))
                         .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(voiceModel.failure != nil ? .orange : .secondary)
                         .lineLimit(1)
                 }
                 Spacer()
                 Button("热词 (\(hotwords.hotwords.count))") { showHotwordsPopover.toggle() }
                     .font(.caption)
                     .popover(isPresented: $showHotwordsPopover) {
-                        HotwordEditorView(store: hotwords, asrEngineLabel: session.voice.model.asrEngineLabel) { updated in
-                            session.voice.model.updateHotwords(updated)
+                        HotwordEditorView(store: hotwords, asrEngineLabel: voiceModel.asrEngineLabel) { updated in
+                            voiceModel.updateHotwords(updated)
                         }
                         .padding(16)
                         .frame(width: 350)
@@ -892,6 +946,60 @@ struct CommandPanel: View {
             .frame(height: 44)
             .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 12))
         }
+    }
+
+    private func commitAPIKeyDraft() {
+        let value = apiKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !value.isEmpty else { return }
+        if let err = session.saveDeepSeekAPIKey(value) {
+            apiKeyFeedback = err
+        } else {
+            apiKeyDraft = ""
+            apiKeyFeedback = "已保存并重新预热语音引擎"
+        }
+    }
+
+    private func voiceErrorBanner(_ message: String) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(.orange)
+            Text(message)
+                .font(.caption)
+                .foregroundStyle(.primary)
+                .lineLimit(2)
+            Spacer(minLength: 4)
+            if !session.hasAPIKey {
+                Button("去设置填写 Key") {
+                    session.refreshAPIKeyStatus()
+                    session.showSettings = true
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.mini)
+            } else {
+                Button("重试") {
+                    voiceModel.dismissBanner()
+                    session.voice.quickCall()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+            }
+            Button { voiceModel.dismissBanner() } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 18, height: 18)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("关闭语音提示")
+        }
+        .padding(.horizontal, 11)
+        .padding(.vertical, 8)
+        .background(.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .strokeBorder(.orange.opacity(0.28))
+        )
     }
 
     private func permissionBadge(_ need: PermissionNeed, granted: Bool) -> some View {

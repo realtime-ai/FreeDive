@@ -210,6 +210,11 @@ final class Conversation: ObservableObject {
         }
     }
 
+    func dismissBanner() {
+        failure = nil
+        notice = nil
+    }
+
     func shutdown() {
         callGeneration &+= 1
         autoCall = false
