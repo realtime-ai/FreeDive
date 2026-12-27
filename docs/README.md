@@ -1,5 +1,6 @@
 # OhMyDive Documentation Index
 
+- [Try OhMyDive on your Mac](getting-started.md) ([简体中文](getting-started.zh-CN.md)) — Setup steps and connecting other AI tools.
 - [Technical Overview](technical-overview.md) ([简体中文](technical-overview.zh-CN.md)) — Modules, repository layout, engineering highlights and per-module commands.
 
 ## Cross-Platform Architecture & Server
