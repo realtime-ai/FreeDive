@@ -499,7 +499,7 @@ final class AgentEngine {
             throw Failure("「帮我执行」需要「辅助功能」权限，请在右上角设置中授权后重试（或切换到「屏幕指引」）")
         }
         guard let apiKey, !apiKey.isEmpty else {
-            throw Failure("请设置 DEEPSEEK_API_KEY 环境变量后重新启动 OhMyDive")
+            throw Failure("请先在右上角「设置」中配置 DeepSeek API Key，或设置 DEEPSEEK_API_KEY 环境变量")
         }
 
         // 3. Acquire power assertion & monitor display wake/topology changes for long-running reliability.

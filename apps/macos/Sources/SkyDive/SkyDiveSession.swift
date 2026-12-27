@@ -109,9 +109,37 @@ final class SkyDiveSession: ObservableObject {
 
     @Published var inCall = false
     @Published var voiceActive = false
+    @Published private(set) var hasAPIKey: Bool = ModelCredentials.hasAPIKey
+    @Published private(set) var hasLocalSavedAPIKey: Bool = ModelCredentials.hasLocalSavedKey
+    @Published private(set) var apiKeyStatusText: String = ModelCredentials.statusSummary
     private var callObserver: AnyCancellable?
     private var voiceActiveObserver: AnyCancellable?
     let voice = VoiceBridge()
+
+    func refreshAPIKeyStatus() {
+        hasAPIKey = ModelCredentials.hasAPIKey
+        hasLocalSavedAPIKey = ModelCredentials.hasLocalSavedKey
+        apiKeyStatusText = ModelCredentials.statusSummary
+    }
+
+    @discardableResult
+    func saveDeepSeekAPIKey(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "请输入有效的 DeepSeek API Key" }
+        do {
+            try ModelCredentials.saveLocalAPIKey(trimmed)
+            refreshAPIKeyStatus()
+            voice.restartAfterCredentialUpdate()
+            return nil
+        } catch {
+            return "保存失败：\(error.localizedDescription)"
+        }
+    }
+
+    func clearSavedAPIKey() {
+        try? ModelCredentials.clearLocalAPIKey()
+        refreshAPIKeyStatus()
+    }
     func voiceFloor(_ occupied: Bool) { engine.voiceOccupied = occupied }
     func warmupNetwork() { engine.warmupConnections() }
     func waitForPreviousRun() async { await activeTask?.value }
@@ -576,6 +604,10 @@ final class SkyDiveSession: ObservableObject {
         }
         let config = NSWorkspace.OpenConfiguration()
         config.createsNewApplicationInstance = true
+        if let envKey = ProcessInfo.processInfo.environment["DEEPSEEK_API_KEY"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !envKey.isEmpty {
+            config.environment = ["DEEPSEEK_API_KEY": envKey]
+        }
         NSWorkspace.shared.openApplication(at: bundleURL, configuration: config) { _, _ in
             DispatchQueue.main.async { NSApp.terminate(nil) }
         }

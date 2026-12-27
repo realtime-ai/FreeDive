@@ -53,4 +53,33 @@ struct AgentActionTests {
                                  value: "x.com/home", enabled: false, x: 0, y: 0, width: 10, height: 10)
         #expect(link.promptLine == "[27] Link @yan5xu yan5xu Verified … =x.com/home 5,5 禁用")
     }
+
+    @Test func credentialsStorePersistsSecurelyAndPrefersEnv() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ohmydive-cred-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let file = dir.appendingPathComponent("credentials.json")
+        let store = CredentialsStore(fileURL: file)
+
+        let empty = store.resolve(environment: [:])
+        #expect(empty.key.isEmpty)
+        #expect(empty.source == .none)
+
+        try store.saveLocalKey("  demo-local-token  ")
+        let attrs = try FileManager.default.attributesOfItem(atPath: file.path)
+        let perms = (attrs[.posixPermissions] as? NSNumber)?.intValue
+        #expect(perms == 0o600)
+
+        let local = store.resolve(environment: [:])
+        #expect(local.key == "demo-local-token")
+        #expect(local.source == .localFile)
+
+        let envOverride = store.resolve(environment: ["DEEPSEEK_API_KEY": "demo-env-token"])
+        #expect(envOverride.key == "demo-env-token")
+        #expect(envOverride.source == .environment)
+
+        try store.clearLocalKey()
+        #expect(store.resolve(environment: [:]).source == .none)
+        #expect(!FileManager.default.fileExists(atPath: file.path))
+    }
 }

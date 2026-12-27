@@ -30,6 +30,14 @@ final class VoiceBridge: NSObject {
         model.start()
     }
 
+    /// Reboots the voice engine after API credentials are saved in Settings.
+    func restartAfterCredentialUpdate() {
+        if model.failure != nil || !model.isStarted {
+            model.shutdown()
+            preload()
+        }
+    }
+
     func syncPanelMode(_ mode: AgentMode) {
         model.setPanelMode(mode == .guide ? "guide" : "execute")
     }
