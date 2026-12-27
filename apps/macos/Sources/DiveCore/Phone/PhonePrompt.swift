@@ -10,8 +10,8 @@ public enum PhonePrompt {
     """
 
     public static let act = intro + """
-    先写一行 think，再写动作，不要写别的：
-    think <一句话：现在在哪、下一步为什么这样做>
+    先写一行极简 think（10字以内），再写动作，不要写别的：
+    think <10字内简述意图>
     <动作>
 
     动作：
@@ -39,8 +39,8 @@ public enum PhonePrompt {
     """
 
     public static let guide = intro + """
-    用户自己操作手机，你只告诉用户下一步点哪里，不会替用户点。先写一行 think，再写一个动作，不要写别的：
-    think <一句话>
+    用户自己操作手机，你只告诉用户下一步点哪里，不会替用户点。先写一行极简 think（10字以内），再写一个动作，不要写别的：
+    think <10字内简述>
     point #n "对用户说的话"      或 point x y "对用户说的话"，会在画面上圈出这个位置
     handover "要用户做什么"      没有具体位置可圈时，例如滑动、输入文字、按实体按键
     wait <毫秒>                  等页面加载
@@ -50,15 +50,34 @@ public enum PhonePrompt {
     话要短，说清楚点什么、为什么。一次只说一步。画面没变说明用户还没做，或点错了，请重新说明。
     """
 
-    public static func payload(thread: ContextThread, guide isGuide: Bool) throws -> Data {
-        let payload: [String: Any] = [
+    /// Lean working-memory budget for iPhone sessions so multi-step / multi-turn runs preserve
+    /// KV-cache prefix hits while keeping payloads compact (2–4 screenshots max instead of 12+).
+    public static let contextLimits = ContextLimits(
+        contextWindow: 128_000,
+        workingBudget: 8_192,
+        observe: 4_096,
+        reflect: 2_048,
+        pruneHigh: 5_200,
+        pruneLow: 2_600,
+        keepTail: 1_200
+    )
+
+    public static func makeContextThread() -> ContextThread {
+        ContextThread(limits: contextLimits, keepScreenshots: 2)
+    }
+
+    public static func payload(thread: ContextThread, guide isGuide: Bool, stream: Bool = false) throws -> Data {
+        var payload: [String: Any] = [
             "model": DeepSeekClient.model,
-            "stream": false,
+            "stream": stream,
             "thinking": ["type": "disabled"],
             "temperature": 0,
-            "max_tokens": 500,
+            "max_tokens": 220,
             "messages": thread.projectedMessages(systemPrompt: isGuide ? guide : act, mergeAdjacentUserMessages: true),
         ]
+        if stream {
+            payload["stream_options"] = ["include_usage": true]
+        }
         return try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
     }
 

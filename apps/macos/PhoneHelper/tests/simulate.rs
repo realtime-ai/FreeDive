@@ -114,11 +114,18 @@ async fn the_agent_acts_under_a_grant() {
         json!({"kind": "text", "text": "你好"}),
         json!({"kind": "key", "usage": 0x2A, "times": 3}),
         json!({"kind": "button", "button": "home"}),
+        json!({"kind": "open_app", "name": "Settings"}),
+        json!({"kind": "open_app", "name": "com.example.demo"}),
     ];
     for (seq, action) in (0..).zip(actions) {
         helper.agent(seq, grant, action.clone()).await;
         assert_eq!(helper.result(seq).await["ok"], true, "{action}");
     }
+    // Unknown app returns `refused` so Swift cleanly falls back to Spotlight.
+    helper
+        .agent(99, grant, json!({"kind": "open_app", "name": "NoSuchAppXYZ"}))
+        .await;
+    assert_eq!(helper.result(99).await["error"], "refused");
 }
 
 #[tokio::test]

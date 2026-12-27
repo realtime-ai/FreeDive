@@ -1,20 +1,28 @@
 //! Reads commands, owns the one connection to a phone, writes events.
 
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 use mirror_input::{
-    ControlSession, DeviceWatcher, InputError, InputHandle, Platform, TouchPhase, Trust,
+    AppInfo, Apps, AppsError, ControlEvent, ControlSession, DeviceWatcher, InputError, InputHandle,
+    IphoneApps, Platform, SimOptions, SimPhone, TouchPhase, Trust,
 };
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::RwLock;
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
-use tokio::time::sleep;
+use tokio::time::{sleep, timeout};
 
+use crate::app_match;
 use crate::gesture;
 use crate::protocol::{AgentAction, AgentError, Command, Event, SetupStep};
 
-const KEY_PAUSE: Duration = Duration::from_millis(25);
+const KEY_PAUSE: Duration = Duration::from_millis(15);
 const LONGEST_KEY_RUN: u16 = 100;
+const CATALOG_TIMEOUT: Duration = Duration::from_secs(3);
+const LAUNCH_TIMEOUT: Duration = Duration::from_secs(4);
+
+type CatalogCache = Arc<RwLock<Option<Vec<AppInfo>>>>;
 
 /// Until stdin closes. Then every finger and key is lifted before this returns.
 pub async fn run(simulated: bool) -> i32 {
@@ -86,6 +94,8 @@ struct Desk {
     simulated: bool,
     events: UnboundedSender<Event>,
     session: Option<ControlSession>,
+    apps: Option<Arc<dyn Apps>>,
+    catalog: CatalogCache,
     frame: Option<(u32, u32)>,
     agent: Option<Agent>,
 }
@@ -96,6 +106,8 @@ impl Desk {
             simulated,
             events,
             session: None,
+            apps: None,
+            catalog: Arc::new(RwLock::new(None)),
             frame: None,
             agent: None,
         }
@@ -111,6 +123,8 @@ impl Desk {
 
     async fn disconnect(&mut self) {
         self.agent = None;
+        self.apps = None;
+        self.catalog = Arc::new(RwLock::new(None));
         if let Some(session) = self.session.take() {
             session.close().await;
         }
@@ -192,17 +206,40 @@ impl Desk {
     async fn connect(&mut self, id: String, number: u64) {
         self.disconnect().await;
         let (sender, mut inbox) = mpsc::unbounded_channel();
-        let session = match self.simulated {
-            true => ControlSession::simulated(sender),
-            false => ControlSession::open(id, sender),
+        let (session, apps): (ControlSession, Arc<dyn Apps>) = match self.simulated {
+            true => {
+                let sim = SimPhone::new(SimOptions::default());
+                let session = sim.control(sender);
+                (session, Arc::new(sim))
+            }
+            false => {
+                let apps: Arc<dyn Apps> = Arc::new(IphoneApps::new(id.clone()));
+                (ControlSession::open(id, sender), apps)
+            }
         };
         if let Some((width, height)) = self.frame {
             session.input().set_frame(width, height);
         }
+        let catalog: CatalogCache = Arc::new(RwLock::new(None));
         self.session = Some(session);
+        self.apps = Some(apps.clone());
+        self.catalog = catalog.clone();
+
         let events = self.events.clone();
         tokio::spawn(async move {
+            let mut warmed = false;
             while let Some(event) = inbox.recv().await {
+                if event == ControlEvent::Ready && !warmed {
+                    warmed = true;
+                    let warm_apps = apps.clone();
+                    let warm_catalog = catalog.clone();
+                    // Pre-fetch localized app display names off the critical path once HID is ready.
+                    tokio::spawn(async move {
+                        if let Ok(Ok(list)) = timeout(CATALOG_TIMEOUT, warm_apps.list()).await {
+                            *warm_catalog.write().await = Some(list);
+                        }
+                    });
+                }
                 if let Some(event) = Event::control(number, event) {
                     let _ = events.send(event);
                 }
@@ -235,9 +272,12 @@ impl Desk {
         let Some(grant) = input.grant() else { return };
         let (work, mut inbox) = mpsc::unbounded_channel();
         let events = self.events.clone();
+        let apps = self.apps.clone();
+        let catalog = self.catalog.clone();
         tokio::spawn(async move {
             while let Some((seq, action)) = inbox.recv().await {
-                let _ = events.send(result(seq, perform(&input, action).await));
+                let outcome = perform(&input, apps.as_deref(), &catalog, action).await;
+                let _ = events.send(result(seq, outcome));
             }
         });
         self.agent = Some(Agent { grant, work });
@@ -262,7 +302,12 @@ fn result(seq: u64, outcome: Result<(), InputError>) -> Event {
 
 /// The handle belongs to one grant: once the person took over, every call fails and nothing more
 /// reaches the phone.
-async fn perform(input: &InputHandle, action: AgentAction) -> Result<(), InputError> {
+async fn perform(
+    input: &InputHandle,
+    apps: Option<&dyn Apps>,
+    catalog: &CatalogCache,
+    action: AgentAction,
+) -> Result<(), InputError> {
     if let Some(steps) = gesture::steps(&action) {
         for step in steps {
             sleep(step.after).await;
@@ -277,15 +322,109 @@ async fn perform(input: &InputHandle, action: AgentAction) -> Result<(), InputEr
     }
     match action {
         AgentAction::Key { usage, times } => {
-            for _ in 0..times.clamp(1, LONGEST_KEY_RUN) {
+            let count = times.clamp(1, LONGEST_KEY_RUN);
+            for index in 0..count {
                 input.agent_key(usage).await?;
-                sleep(KEY_PAUSE).await;
+                if index + 1 < count {
+                    sleep(KEY_PAUSE).await;
+                }
             }
             Ok(())
         }
         AgentAction::Button { button } => input.agent_button(button).await,
         AgentAction::Text { text } => input.agent_text(text).await,
+        AgentAction::OpenApp { name } => open_app(input, apps, catalog, &name).await,
         // `gesture::steps` has the others.
         _ => Err(InputError::Refused("not an action")),
+    }
+}
+
+/// Launches an installed app directly via CoreDevice (~60 ms). Returns `Refused` when the app
+/// cannot be matched or launched directly so the Swift engine can fall back to Spotlight.
+async fn open_app(
+    input: &InputHandle,
+    apps: Option<&dyn Apps>,
+    catalog: &CatalogCache,
+    name: &str,
+) -> Result<(), InputError> {
+    if input.is_taken() {
+        return Err(InputError::Revoked);
+    }
+    let Some(apps) = apps else {
+        return Err(InputError::Refused("app service unavailable"));
+    };
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err(InputError::Refused("empty app name"));
+    }
+
+    // 1. Try cached device catalog first (respects localized names and simulated apps).
+    let cached_id = {
+        let guard = catalog.read().await;
+        guard
+            .as_deref()
+            .and_then(|list| app_match::resolve(trimmed, list).map(str::to_owned))
+    };
+    if let Some(bundle_id) = cached_id {
+        if try_launch(apps, &bundle_id).await {
+            return if input.is_taken() {
+                Err(InputError::Revoked)
+            } else {
+                Ok(())
+            };
+        }
+    }
+
+    // 2. If catalog isn't populated yet, try an immediate zero-wait launch for exact bundle IDs
+    //    or built-in well-known aliases before falling back to a full catalog fetch.
+    let catalog_empty = catalog.read().await.is_none();
+    if catalog_empty {
+        let direct_candidate = if app_match::looks_like_bundle_id(trimmed) {
+            Some(trimmed)
+        } else {
+            app_match::known_bundle_id(trimmed)
+        };
+        if let Some(bundle_id) = direct_candidate
+            && try_launch(apps, bundle_id).await
+        {
+            return if input.is_taken() {
+                Err(InputError::Revoked)
+            } else {
+                Ok(())
+            };
+        }
+    }
+
+    // 3. Refresh catalog once (handles newly installed apps or pre-warm race), then resolve & launch.
+    if input.is_taken() {
+        return Err(InputError::Revoked);
+    }
+    if let Ok(Ok(fresh)) = timeout(CATALOG_TIMEOUT, apps.list()).await {
+        let matched = app_match::resolve(trimmed, &fresh).map(str::to_owned);
+        *catalog.write().await = Some(fresh);
+        if let Some(bundle_id) = matched
+            && !input.is_taken()
+            && try_launch(apps, &bundle_id).await
+        {
+            return if input.is_taken() {
+                Err(InputError::Revoked)
+            } else {
+                Ok(())
+            };
+        }
+    }
+
+    if input.is_taken() {
+        Err(InputError::Revoked)
+    } else {
+        Err(InputError::Refused("app could not be launched directly"))
+    }
+}
+
+async fn try_launch(apps: &dyn Apps, bundle_id: &str) -> bool {
+    match timeout(LAUNCH_TIMEOUT, apps.open(bundle_id)).await {
+        Ok(Ok(())) => true,
+        Ok(Err(AppsError::NoSuchApp | AppsError::Unsupported | AppsError::Refused(_))) => false,
+        Ok(Err(_)) | Err(_) => false,
     }
 }

@@ -151,18 +151,42 @@ struct PhoneActionTests {
         #expect(PhoneRisk.of(elsewhere, on: screen("天气")) == nil)
     }
 
+    @Test func testStreamBuilderMatchesBatchParserAndStopsOnNonTypingChain() {
+        var builder = PhonePlan.StreamBuilder()
+        #expect(builder.push(line: "think 点搜索并输入") == .thought("点搜索并输入"))
+        #expect(builder.push(line: "tap #2") == .action(.tap(.line(2)), endsChain: false))
+        #expect(builder.push(line: #"type "咖啡""#) == .action(.type("咖啡"), endsChain: false))
+        #expect(builder.push(line: "enter") == .action(.enter, endsChain: false))
+        #expect(builder.push(line: "tap #5") == .stopChain)
+        #expect(builder.chainEnded)
+        #expect(builder.plan == PhonePlan.parse("think 点搜索并输入\ntap #2\ntype \"咖啡\"\nenter\ntap #5"))
+
+        var single = PhonePlan.StreamBuilder()
+        #expect(single.push(line: "open 微信") == .action(.open("微信"), endsChain: true))
+        #expect(single.chainEnded)
+        #expect(single.push(line: "enter") == .ignore)
+    }
+
     // MARK: Model
 
     @Test func testTheRequestHasTheScreenAndTheRules() throws {
-        var thread = ContextThread(contextWindow: 128_000)
+        var thread = PhonePrompt.makeContextThread()
         thread.appendInstruction("打开设置")
         thread.appendScreenshot(jpeg: Data([1, 2, 3]))
         let data = try PhonePrompt.payload(thread: thread, guide: false)
         let root = try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+        #expect(root["stream"] as? Bool == false)
         let messages = try #require(root["messages"] as? [[String: Any]])
         #expect(messages.count == 2)
         let content = try #require(messages[0]["content"] as? String)
         #expect(content.contains("handover"))
+
+        let streamData = try PhonePrompt.payload(thread: thread, guide: false, stream: true)
+        let streamRoot = try #require(try JSONSerialization.jsonObject(with: streamData) as? [String: Any])
+        #expect(streamRoot["stream"] as? Bool == true)
+        let streamOpts = try #require(streamRoot["stream_options"] as? [String: Any])
+        #expect(streamOpts["include_usage"] as? Bool == true)
+        #expect(thread.limits.pruneHigh == PhonePrompt.contextLimits.pruneHigh)
     }
 
     @Test func testTheAnswerOfTheModel() throws {

@@ -23,6 +23,8 @@ struct PhoneProtocolTests {
                          #"{"type":"agent","seq":7,"grant":2,"action":{"kind":"swipe","from":[0.5,0.7],"to":[0.5,0.3],"ms":300}}"#)
         try assertWrites(.agent(seq: 8, grant: 2, input: .key(usage: 40, times: 1)),
                          #"{"type":"agent","seq":8,"grant":2,"action":{"kind":"key","usage":40,"times":1}}"#)
+        try assertWrites(.agent(seq: 9, grant: 2, input: .openApp(name: "微信")),
+                         #"{"type":"agent","seq":9,"grant":2,"action":{"kind":"open_app","name":"微信"}}"#)
         try assertWrites(.installImage(id: "u", directory: "/a b", replace: true),
                          #"{"type":"install_image","id":"u","dir":"/a b","replace":true}"#)
     }

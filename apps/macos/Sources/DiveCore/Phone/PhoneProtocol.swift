@@ -32,6 +32,8 @@ public enum PhoneInput: Equatable, Sendable {
     case key(usage: Int, times: Int)
     case button(PhoneButton)
     case text(String)
+    /// Launches an installed app directly by display name or bundle ID over CoreDevice.
+    case openApp(name: String)
 
     var json: [String: Any] {
         switch self {
@@ -43,6 +45,7 @@ public enum PhoneInput: Equatable, Sendable {
         case .key(let usage, let times): return ["kind": "key", "usage": usage, "times": times]
         case .button(let button): return ["kind": "button", "button": button.rawValue]
         case .text(let text): return ["kind": "text", "text": text]
+        case .openApp(let name): return ["kind": "open_app", "name": name]
         }
     }
 }

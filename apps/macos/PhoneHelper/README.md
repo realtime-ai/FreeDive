@@ -35,7 +35,7 @@ The connection to the phone comes from the `mirror-input` crate of [agent-mobile
 | `grant`, `revoke` | | Let the agent act, or stop it |
 | `agent` | `seq`, `grant`, `action` | See below |
 
-`action` has a `kind`: `tap`, `double_tap` and `long_press` with `x`, `y`; `swipe` with `from`, `to`, `ms`; `key` with `usage`, `times`; `button` with `button`; `text` with `text`.
+`action` has a `kind`: `tap`, `double_tap` and `long_press` with `x`, `y`; `swipe` with `from`, `to`, `ms`; `key` with `usage`, `times`; `button` with `button`; `text` with `text`; `open_app` with `name`.
 
 ## Events
 

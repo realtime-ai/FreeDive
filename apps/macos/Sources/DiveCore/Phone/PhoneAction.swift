@@ -61,27 +61,63 @@ public struct PhonePlan: Equatable, Sendable {
         self.actions = actions
     }
 
-    public static func parse(_ answer: String) -> PhonePlan {
-        var thought = ""
-        var actions: [PhoneAction] = []
-        for raw in answer.components(separatedBy: .newlines) {
+    /// Incremental parser shared by both batch (`PhonePlan.parse`) and SSE streaming execution,
+    /// guaranteeing identical grammar and chaining boundaries.
+    public struct StreamBuilder: Sendable {
+        public enum Event: Equatable, Sendable {
+            case thought(String)
+            case action(PhoneAction, endsChain: Bool)
+            case stopChain
+            case ignore
+        }
+
+        public private(set) var thought = ""
+        public private(set) var actions: [PhoneAction] = []
+        public private(set) var chainEnded = false
+
+        public init() {}
+
+        public mutating func push(line raw: String) -> Event {
+            guard !chainEnded else { return .ignore }
             let line = raw.trimmingCharacters(in: .whitespaces)
-            guard !line.isEmpty, !line.hasPrefix("```") else { continue }
-            if let text = Self.after("think", line) {
-                if thought.isEmpty { thought = text }
-                continue
+            guard !line.isEmpty, !line.hasPrefix("```") else { return .ignore }
+            if let text = PhonePlan.after("think", line) {
+                if thought.isEmpty {
+                    thought = text
+                    return .thought(text)
+                }
+                return .ignore
             }
-            guard let action = Self.action(line) else {
+            guard let action = PhonePlan.action(line) else {
                 // What follows was meant for a screen that this line was to bring about.
-                if !actions.isEmpty { break }
-                continue
+                if !actions.isEmpty {
+                    chainEnded = true
+                    return .stopChain
+                }
+                return .ignore
             }
             // Every other action needs a look at what the last one did.
-            if !actions.isEmpty, !action.continuesTyping { break }
+            if !actions.isEmpty, !action.continuesTyping {
+                chainEnded = true
+                return .stopChain
+            }
             actions.append(action)
-            if actions.count == longestChain || !(action.continuesTyping || Self.givesCursor(action)) { break }
+            let endsChain = actions.count == PhonePlan.longestChain
+                || !(action.continuesTyping || PhonePlan.givesCursor(action))
+            if endsChain { chainEnded = true }
+            return .action(action, endsChain: endsChain)
         }
-        return PhonePlan(thought: thought, actions: actions)
+
+        public var plan: PhonePlan { PhonePlan(thought: thought, actions: actions) }
+    }
+
+    public static func parse(_ answer: String) -> PhonePlan {
+        var builder = StreamBuilder()
+        for raw in answer.components(separatedBy: .newlines) {
+            _ = builder.push(line: raw)
+            if builder.chainEnded { break }
+        }
+        return builder.plan
     }
 
     private static func givesCursor(_ action: PhoneAction) -> Bool {
@@ -207,7 +243,7 @@ extension PhoneAction {
         case .home: return .button(.home)
         case .appSwitcher: return .button(.appSwitcher)
         // The gesture of iOS, which starts at the very edge.
-        case .back: return .swipe(fromX: 0.002, fromY: 0.5, toX: 0.7, toY: 0.5, ms: 250)
+        case .back: return .swipe(fromX: 0.002, fromY: 0.5, toX: 0.7, toY: 0.5, ms: 200)
         case .open, .wait, .point, .handOver, .done, .fail: return nil
         }
     }
@@ -222,10 +258,10 @@ extension PhoneAction {
         let (left, right) = span(center.x)
         let (top, bottom) = span(center.y)
         switch direction {
-        case .up: return .swipe(fromX: center.x, fromY: bottom, toX: center.x, toY: top, ms: 350)
-        case .down: return .swipe(fromX: center.x, fromY: top, toX: center.x, toY: bottom, ms: 350)
-        case .left: return .swipe(fromX: right, fromY: center.y, toX: left, toY: center.y, ms: 300)
-        case .right: return .swipe(fromX: left, fromY: center.y, toX: right, toY: center.y, ms: 300)
+        case .up: return .swipe(fromX: center.x, fromY: bottom, toX: center.x, toY: top, ms: 240)
+        case .down: return .swipe(fromX: center.x, fromY: top, toX: center.x, toY: bottom, ms: 240)
+        case .left: return .swipe(fromX: right, fromY: center.y, toX: left, toY: center.y, ms: 220)
+        case .right: return .swipe(fromX: left, fromY: center.y, toX: right, toY: center.y, ms: 220)
         }
     }
 

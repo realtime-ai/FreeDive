@@ -103,7 +103,7 @@ final class PhoneScreenNSView: NSView {
             case .swipe(let fromX, let fromY, let toX, let toY, let ms):
                 agent.slide(from: geometry.point(CGPoint(x: fromX, y: fromY)), to: geometry.point(CGPoint(x: toX, y: toY)),
                             for: Double(ms) / 1000)
-            case .key, .button, .text: break
+            case .key, .button, .text, .openApp: break
             }
         }
     }

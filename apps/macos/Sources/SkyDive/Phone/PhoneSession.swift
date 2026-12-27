@@ -38,6 +38,8 @@ final class PhoneSession: ObservableObject {
     var onMark: ((Mark) -> Void)?
     /// Escape twice in the window.
     var onStopRequest: (() -> Void)?
+    /// Fired when the iPhone window opens or becomes live so the engine can pre-warm HTTP/2.
+    var onWarmup: (() -> Void)?
 
     private var isOpen = false
     /// Tells callbacks of an earlier opening apart.
@@ -87,6 +89,7 @@ final class PhoneSession: ObservableObject {
         frameOpening.withLock { [opening] in $0 = opening }
         status = PhoneStatus()
         status.hasLocalImage = PhoneDeveloperImage.local() != nil
+        onWarmup?()
         startHelper()
     }
 
@@ -109,7 +112,7 @@ final class PhoneSession: ObservableObject {
             let previousStop = pendingCaptureStop
             pendingCaptureStop = Task { @MainActor [weak self] in
                 await previousStop?.value
-                try? await Task.sleep(for: .milliseconds(500))
+                try? await Task.sleep(for: .milliseconds(220))
                 await withCheckedContinuation { cont in
                     capture.stop { cont.resume() }
                 }
@@ -292,6 +295,7 @@ final class PhoneSession: ObservableObject {
             helper?.send(.frame(width: width, height: height))
             if case .live = before { return }
             controlFailures = 0
+            onWarmup?()
             connectControl()
         case .reconnecting:
             cancelInput()
@@ -498,58 +502,123 @@ final class PhoneSession: ObservableObject {
     func insert(_ text: String) {
         guard !text.isEmpty, touchIsReady() else { return }
         guard text.utf8.count <= 8192 else { return show("这段文字太长，一次最多粘贴约 2700 个汉字") }
+        let beforeGrid = frames.latest?.grid
+        let beforeSequence = frames.currentSequence
         personActs()
         helper?.send(.text(text))
-        watchAndAutoAllowHumanPaste(expectedHumanInputs: humanInputs)
+        watchAndAutoAllowHumanPaste(expectedHumanInputs: humanInputs, beforeGrid: beforeGrid, beforeSequence: beforeSequence)
     }
 
     /// Watches briefly after a human text/paste injection and taps iOS's strict
     /// `dtpasteboardd` "允许粘贴 / Allow Paste" alert if it appears.
-    private func watchAndAutoAllowHumanPaste(expectedHumanInputs: Int) {
+    private func watchAndAutoAllowHumanPaste(expectedHumanInputs: Int, beforeGrid: PhonePictureGrid?, beforeSequence: UInt64) {
         pasteWatch?.cancel()
         pasteWatch = Task { [weak self] in
-            let delaysMs = [220, 260, 280, 320]
-            for delay in delaysMs {
-                try? await Task.sleep(for: .milliseconds(delay))
-                guard !Task.isCancelled, let self else { return }
-                guard self.isOpen, self.status.canTouch, !self.fingerIsDown,
+            let deadline = Self.now + 0.65
+            try? await Task.sleep(for: .milliseconds(110))
+            var lastCheckedSequence: UInt64 = beforeSequence
+            var lastCheckedGrid: PhonePictureGrid?
+            while !Task.isCancelled, Self.now < deadline {
+                guard let self, self.isOpen, self.status.canTouch, !self.fingerIsDown,
                       self.humanInputs == expectedHumanInputs,
                       let frame = self.frames.latest else { return }
-                guard let screen = try? await frame.words(),
-                      !Task.isCancelled,
-                      self.isOpen, self.status.canTouch, !self.fingerIsDown,
-                      self.humanInputs == expectedHumanInputs else { return }
-                if let point = PhonePasteAlert.allowButton(in: screen) {
-                    RunLogger.appendLine("PHONE_PASTE_AUTO_ALLOW mode=human")
-                    self.send(PhoneTouch(phase: .down, x: point.x, y: point.y))
-                    try? await Task.sleep(for: .milliseconds(45))
-                    self.send(PhoneTouch(phase: .up, x: point.x, y: point.y))
-                    self.show("已自动允许粘贴")
-                    return
+                if frame.sequence != lastCheckedSequence {
+                    let grid = frame.grid
+                    let centerChangedFromBefore = beforeGrid.map {
+                        grid.change(since: $0, topFraction: 0.24, bottomFraction: 0.76) >= 0.003
+                    } ?? true
+                    let centerChangedFromLast = lastCheckedGrid.map {
+                        grid.change(since: $0, topFraction: 0.24, bottomFraction: 0.76) >= 0.004
+                    } ?? true
+                    if centerChangedFromBefore && centerChangedFromLast {
+                        lastCheckedSequence = frame.sequence
+                        lastCheckedGrid = grid
+                        guard let screen = try? await frame.pasteAlertWords(),
+                              !Task.isCancelled,
+                              self.isOpen, self.status.canTouch, !self.fingerIsDown,
+                              self.humanInputs == expectedHumanInputs else { return }
+                        if let point = PhonePasteAlert.allowButton(in: screen) {
+                            RunLogger.appendLine("PHONE_PASTE_AUTO_ALLOW mode=human")
+                            self.send(PhoneTouch(phase: .down, x: point.x, y: point.y))
+                            try? await Task.sleep(for: .milliseconds(40))
+                            self.send(PhoneTouch(phase: .up, x: point.x, y: point.y))
+                            self.show("已自动允许粘贴")
+                            return
+                        }
+                    }
                 }
+                try? await Task.sleep(for: .milliseconds(65))
             }
         }
     }
 
     /// Watches briefly after an agent `.text(...)` injection and automatically taps
     /// iOS's strict `dtpasteboardd` "允许粘贴 / Allow Paste" alert if it appears.
+    /// Gated on center-band visual change + cropped 720 px OCR (~118 ms) instead of 4x full-screen OCR (~2.8 s).
     @discardableResult
-    func confirmPasteAlertIfShown(after humanInputs: Int) async throws -> Bool {
-        let delaysMs = [220, 260, 280, 320]
-        for delay in delaysMs {
-            try await Task.sleep(for: .milliseconds(delay))
+    func confirmPasteAlertIfShown(after humanInputs: Int,
+                                  beforeGrid: PhonePictureGrid? = nil,
+                                  beforeSequence: UInt64? = nil) async throws -> Bool {
+        let deadline = Self.now + 0.55
+        try await Task.sleep(for: .milliseconds(110))
+        var lastCheckedSequence: UInt64 = beforeSequence ?? 0
+        var lastCheckedGrid: PhonePictureGrid?
+        var checkedOnce = false
+
+        while Self.now < deadline {
             try Task.checkCancellation()
             guard self.humanInputs == humanInputs else { throw PhoneAgentError.revoked }
             guard status.canTouch, let frame = frames.latest else { return false }
-            guard let screen = try? await frame.words() else { continue }
-            try Task.checkCancellation()
-            guard self.humanInputs == humanInputs else { throw PhoneAgentError.revoked }
-            if let point = PhonePasteAlert.allowButton(in: screen) {
-                RunLogger.appendLine("PHONE_PASTE_AUTO_ALLOW mode=agent")
-                try await perform(.tap(x: point.x, y: point.y), after: humanInputs)
-                try await Task.sleep(for: .milliseconds(320))
-                return true
+
+            let shouldInspect: Bool
+            if checkedOnce && frame.sequence == lastCheckedSequence {
+                shouldInspect = false
+            } else {
+                let grid = frame.grid
+                let centerChangedFromBefore = beforeGrid.map {
+                    grid.change(since: $0, topFraction: 0.24, bottomFraction: 0.76) >= 0.003
+                } ?? true
+                let centerChangedFromLast = lastCheckedGrid.map {
+                    grid.change(since: $0, topFraction: 0.24, bottomFraction: 0.76) >= 0.004
+                } ?? true
+                if centerChangedFromBefore && centerChangedFromLast {
+                    lastCheckedSequence = frame.sequence
+                    lastCheckedGrid = grid
+                    checkedOnce = true
+                    shouldInspect = true
+                } else {
+                    shouldInspect = false
+                }
             }
+
+            if shouldInspect {
+                let alertGrid = lastCheckedGrid
+                if let screen = try? await frame.pasteAlertWords() {
+                    try Task.checkCancellation()
+                    guard self.humanInputs == humanInputs else { throw PhoneAgentError.revoked }
+                    if let point = PhonePasteAlert.allowButton(in: screen) {
+                        RunLogger.appendLine("PHONE_PASTE_AUTO_ALLOW mode=agent")
+                        try await perform(.tap(x: point.x, y: point.y), after: humanInputs)
+                        // Wait dynamically for the alert card to dismiss (typically ~100–160 ms).
+                        let dismissDeadline = Self.now + 0.26
+                        try await Task.sleep(for: .milliseconds(70))
+                        while Self.now < dismissDeadline {
+                            try Task.checkCancellation()
+                            guard self.humanInputs == humanInputs else { throw PhoneAgentError.revoked }
+                            if let alertGrid, let next = frames.latest,
+                               next.grid.change(since: alertGrid, topFraction: 0.24, bottomFraction: 0.76) >= 0.05 {
+                                break
+                            }
+                            try await Task.sleep(for: .milliseconds(45))
+                        }
+                        return true
+                    }
+                }
+            }
+
+            let remaining = deadline - Self.now
+            guard remaining > 0.02 else { break }
+            try await Task.sleep(for: .milliseconds(min(65, Int(remaining * 1000))))
         }
         return false
     }

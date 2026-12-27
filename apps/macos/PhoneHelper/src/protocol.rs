@@ -92,6 +92,10 @@ pub enum AgentAction {
     Text {
         text: String,
     },
+    /// Directly launches an installed app by display name or bundle ID via CoreDevice.
+    OpenApp {
+        name: String,
+    },
 }
 
 fn once() -> u16 {
@@ -253,6 +257,16 @@ mod tests {
                 action: AgentAction::Key {
                     usage: 40,
                     times: 1
+                }
+            }
+        );
+        assert_eq!(
+            read(r#"{"type":"agent","seq":9,"grant":2,"action":{"kind":"open_app","name":"微信"}}"#),
+            Command::Agent {
+                seq: 9,
+                grant: 2,
+                action: AgentAction::OpenApp {
+                    name: "微信".into()
                 }
             }
         );

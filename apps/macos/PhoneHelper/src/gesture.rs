@@ -9,8 +9,9 @@ use crate::protocol::AgentAction;
 
 /// About one report for every frame of the phone.
 const STEP_MS: u64 = 16;
-const TAP_MS: u64 = 70;
-const DOUBLE_TAP_GAP_MS: u64 = 90;
+/// iOS reliably registers a clean tap at 40 ms (down from 70 ms).
+const TAP_MS: u64 = 40;
+const DOUBLE_TAP_GAP_MS: u64 = 65;
 /// iOS takes 500 ms for a long press. Some apps wait a little longer.
 const LONG_PRESS_MS: u64 = 750;
 const SWIPE_MS: std::ops::RangeInclusive<u64> = 80..=3000;

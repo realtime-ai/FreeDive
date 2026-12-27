@@ -1,5 +1,6 @@
 //! One JSON object per line on stdin and stdout. See README.md for the messages.
 
+mod app_match;
 mod gesture;
 mod protocol;
 mod serve;

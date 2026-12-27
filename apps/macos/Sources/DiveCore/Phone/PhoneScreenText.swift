@@ -94,14 +94,22 @@ public struct PhonePictureGrid: Equatable, Sendable {
 
     /// Part of the picture that changed, without the status bar and its clock. 1 when the phone was turned.
     public func change(since other: PhonePictureGrid) -> Double {
+        change(since: other, topFraction: 0.055, bottomFraction: 1.0)
+    }
+
+    /// Part of a vertical band `[topFraction, bottomFraction]` that changed. 1 when dimensions differ.
+    public func change(since other: PhonePictureGrid, topFraction: Double, bottomFraction: Double) -> Double {
         guard columns == other.columns, rows == other.rows, cells.count == columns * rows,
               other.cells.count == cells.count else { return 1 }
-        let first = columns * Int((Double(rows) * 0.055).rounded(.up))
-        guard first < cells.count else { return 0 }
+        let startRow = max(0, min(rows, Int((Double(rows) * topFraction).rounded(.up))))
+        let endRow = max(startRow, min(rows, Int((Double(rows) * bottomFraction).rounded(.down))))
+        let first = columns * startRow
+        let last = columns * endRow
+        guard first < last, last <= cells.count else { return 0 }
         var changed = 0
-        for index in first..<cells.count where abs(Int(cells[index]) - Int(other.cells[index])) >= Self.visibleStep {
+        for index in first..<last where abs(Int(cells[index]) - Int(other.cells[index])) >= Self.visibleStep {
             changed += 1
         }
-        return Double(changed) / Double(cells.count - first)
+        return Double(changed) / Double(last - first)
     }
 }

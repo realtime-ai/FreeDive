@@ -145,7 +145,7 @@ enum PhoneLiveCheck {
                     apiKey: apiKey,
                     maxSteps: 6,
                     priorContext: nil,
-                    thread: ContextThread(contextWindow: 128_000),
+                    thread: PhonePrompt.makeContextThread(),
                     logger: logger,
                     callbacks: .init(
                         threadChanged: { _ in },

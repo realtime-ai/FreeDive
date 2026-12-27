@@ -42,8 +42,11 @@ struct PhoneScreenTests {
         let before = PhonePictureGrid(columns: 10, rows: 100, cells: cells)
         cells[5] = 250
         #expect(PhonePictureGrid(columns: 10, rows: 100, cells: cells).change(since: before) == 0)
+        // A top-band change must not trigger a center-band paste-alert diff.
+        #expect(PhonePictureGrid(columns: 10, rows: 100, cells: cells).change(since: before, topFraction: 0.24, bottomFraction: 0.76) == 0)
         for index in 500..<594 { cells[index] = 0 }
         #expect(abs(PhonePictureGrid(columns: 10, rows: 100, cells: cells).change(since: before) - 0.1) <= 1e-9)
+        #expect(PhonePictureGrid(columns: 10, rows: 100, cells: cells).change(since: before, topFraction: 0.24, bottomFraction: 0.76) > 0.15)
         #expect(PhonePictureGrid(columns: 100, rows: 10, cells: cells).change(since: before) == 1)
     }
 

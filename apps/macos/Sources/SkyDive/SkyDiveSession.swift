@@ -88,10 +88,17 @@ final class SkyDiveSession: ObservableObject {
             guard oldValue != target else { return }
             startNewConversation(clearText: false)
             refreshPermissions()
+            if target == .phone {
+                phoneEngine.warmupConnections()
+            }
         }
     }
     let phone = PhoneSession()
-    private lazy var phoneEngine = PhoneAgentEngine(phone: phone)
+    private lazy var phoneEngine: PhoneAgentEngine = {
+        let engine = PhoneAgentEngine(phone: phone)
+        phone.onWarmup = { [weak engine] in engine?.warmupConnections() }
+        return engine
+    }()
     var onFocusPhoneWindow: (() -> Void)?
     var onFocusMainPanel: (() -> Void)?
 
@@ -175,7 +182,10 @@ final class SkyDiveSession: ObservableObject {
         refreshAPIKeyStatus()
     }
     func voiceFloor(_ occupied: Bool) { engine.voiceOccupied = occupied }
-    func warmupNetwork() { engine.warmupConnections() }
+    func warmupNetwork() {
+        engine.warmupConnections()
+        if target == .phone { phoneEngine.warmupConnections() }
+    }
     func waitForPreviousRun() async { await activeTask?.value }
     func prepareVoicePrePlan(specID: String, goal: String, guide: Bool) {
         let trimmed = goal.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -718,6 +728,10 @@ final class SkyDiveSession: ObservableObject {
         }
     }
 
+    private func makeContextThread() -> ContextThread {
+        target == .phone ? PhonePrompt.makeContextThread() : ContextThread(contextWindow: 128_000)
+    }
+
     /// Starts a fresh multi-turn conversation: stops any active task + in-flight LLM, clears
     /// conversation history and persisted LLM ContextThread, and returns to the idle composer.
     func startNewConversation(clearText: Bool = true) {
@@ -727,7 +741,7 @@ final class SkyDiveSession: ObservableObject {
         conversation.reset()
         conversationTurns = []
         activeTaskGeneration = conversation.generation
-        sharedContextThread = ContextThread(contextWindow: 128_000)
+        sharedContextThread = makeContextThread()
         compactResultDismissTask?.cancel()
         compactResultDismissTask = nil
         compactResultVisible = false
@@ -938,12 +952,13 @@ final class SkyDiveSession: ObservableObject {
 
         if !keepConversation && !wasWorking {
             conversation.reset()
-            sharedContextThread = ContextThread(contextWindow: 128_000)
+            sharedContextThread = makeContextThread()
         }
 
         if wasWorking {
             // 1. Immediately abort all in-flight LLM HTTP/SSE & slow-reflection requests.
             engine.cancelInFlightLLM(reason: "mid_task_modify")
+            phoneEngine.cancelInFlightLLM(reason: "mid_task_modify")
             // 2. Unblock any pending confirmation/guide continuations and cancel the old Task.
             resolvePendingContinuationsOnStop()
             if let oldID = state.activeID {
@@ -1006,7 +1021,7 @@ final class SkyDiveSession: ObservableObject {
             }
             guard !Task.isCancelled, self.activeTaskGeneration == runGen else { return }
 
-            let startingThread = keepConversation ? self.sharedContextThread : ContextThread(contextWindow: 128_000)
+            let startingThread = keepConversation ? self.sharedContextThread : self.makeContextThread()
 
             defer {
                 if self.activeTaskGeneration == runGen {
@@ -1211,6 +1226,7 @@ final class SkyDiveSession: ObservableObject {
     func stop(reason: String = "已停止后续操作，已完成的步骤会保留", expandPanel: Bool = false) {
         engine.cancelSpeculativePrePlan(specID: nil, reason: reason)
         engine.cancelInFlightLLM(reason: reason)
+        phoneEngine.cancelInFlightLLM(reason: reason)
         resolvePendingContinuationsOnStop()
         let actions = state.history.map(\.summary)
         if let id = state.activeID {
