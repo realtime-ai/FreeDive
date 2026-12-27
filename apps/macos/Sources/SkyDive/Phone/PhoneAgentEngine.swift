@@ -45,7 +45,7 @@ final class PhoneAgentEngine {
 
     func run(goal: String, guide: Bool, apiKey: String, maxSteps: Int?, priorContext: String?,
              thread startingThread: ContextThread, logger: RunLogger, callbacks: Callbacks) async throws {
-        guard !apiKey.isEmpty else { throw Failure("缺少 DEEPSEEK_API_KEY，无法执行 iPhone 任务") }
+        guard !apiKey.isEmpty else { throw Failure("请先在右上角「设置」中配置 DeepSeek API Key，或设置 DEEPSEEK_API_KEY 环境变量") }
         let awake = PowerAssertionGuard(reason: "OhMyDive 正在操作 iPhone")
         awake.acquire()
         defer { awake.release() }
@@ -91,7 +91,7 @@ final class PhoneAgentEngine {
             }
 
             callbacks.emit(.thinking(.fast, "正在决定下一步…"))
-            let (plan, tokens) = try await decide(&thread, view, note, step: step, guide: guide, logger)
+            let (plan, tokens) = try await decide(&thread, view, note, step: step, guide: guide, apiKey: apiKey, logger)
             callbacks.threadChanged(thread)
             let decided = monotonicMs()
             note = nil
@@ -179,7 +179,7 @@ final class PhoneAgentEngine {
 
     // MARK: Decide
 
-    private func decide(_ thread: inout ContextThread, _ view: View, _ note: String?, step: Int, guide: Bool,
+    private func decide(_ thread: inout ContextThread, _ view: View, _ note: String?, step: Int, guide: Bool, apiKey: String,
                         _ logger: RunLogger) async throws -> (PhonePlan, Int) {
         let head = "第 \(step) 步。" + (note.map { "上一步之后：\($0)" } ?? "")
         thread.appendState(app: "iPhone", head: head, stateBody: "屏幕文字：\n\(view.text.prompt)")
@@ -188,7 +188,7 @@ final class PhoneAgentEngine {
 
         for attempt in 0..<3 {
             var request = StreamedPlanner.makeStreamRequest(body: try PhonePrompt.payload(thread: thread, guide: guide),
-                                                            apiKey: ModelCredentials.apiKey)
+                                                            apiKey: apiKey)
             request.timeoutInterval = 40
             do {
                 let (data, response) = try await session.data(for: request)
