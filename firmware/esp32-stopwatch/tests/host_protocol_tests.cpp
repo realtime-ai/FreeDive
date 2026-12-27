@@ -85,6 +85,70 @@ int main()
     auto receipt = make_receipt_json("req-1", true, "ok", 16);
     assert(receipt.find("\"accepted\":true") != std::string::npos);
 
+    // 6. ASCII keyboard mapping (used by Report ID 2 direct typing on iOS)
+    assert(lookup_ascii_key('a', mod, key) && mod == 0 && key == 0x04);
+    assert(lookup_ascii_key('O', mod, key) && mod == kModLeftShift && key == (0x04 + ('o' - 'a')));
+    assert(lookup_ascii_key('0', mod, key) && mod == 0 && key == 0x27);
+    assert(lookup_ascii_key(' ', mod, key) && mod == 0 && key == 0x2C);
+    assert(lookup_ascii_key('@', mod, key) && mod == kModLeftShift && key == 0x1F);
+
+    // 7. Strict USB HID Report Map structural validator (catches iOS IOHIDDescriptorParser rejections)
+    {
+        const uint8_t* p = kCompositeReportMap;
+        const size_t n = sizeof(kCompositeReportMap);
+        int depth = 0;
+        int app_collections = 0;
+        bool has_report_id_in_app = false;
+        bool has_usage_min = false;
+        bool has_usage_max = false;
+        for (size_t i = 0; i < n; ) {
+            uint8_t b = p[i++];
+            assert(b != 0xFE); // no long items
+            uint8_t size_code = b & 0x03u;
+            size_t dlen = (size_code == 3) ? 4 : size_code;
+            uint8_t type = (b >> 2) & 0x03u;
+            uint8_t tag = (b >> 4) & 0x0Fu;
+            assert(i + dlen <= n);
+            uint32_t val = 0;
+            for (size_t k = 0; k < dlen; ++k) val |= static_cast<uint32_t>(p[i + k]) << (8 * k);
+            i += dlen;
+
+            if (type == 0) { // Main item
+                if (tag == 0x0A) { // Collection
+                    if (depth == 0) {
+                        ++app_collections;
+                        has_report_id_in_app = false;
+                    }
+                    ++depth;
+                } else if (tag == 0x0C) { // End Collection
+                    assert(depth > 0);
+                    --depth;
+                    if (depth == 0) assert(has_report_id_in_app);
+                } else if (tag == 0x08) { // Input
+                    bool is_const = (val & 0x01u) != 0;
+                    bool is_var = (val & 0x02u) != 0;
+                    if (!is_const && !is_var) {
+                        // Data Array input MUST have Usage Minimum & Usage Maximum for iOS!
+                        assert(has_usage_min && has_usage_max);
+                    }
+                }
+                // Main items clear local state (Usage Min / Max)
+                has_usage_min = false;
+                has_usage_max = false;
+            } else if (type == 1) { // Global item
+                if (tag == 0x08) { // Report ID
+                    assert(val > 0);
+                    has_report_id_in_app = true;
+                }
+            } else if (type == 2) { // Local item
+                if (tag == 0x01) has_usage_min = true;
+                if (tag == 0x02) has_usage_max = true;
+            }
+        }
+        assert(depth == 0);
+        assert(app_collections == 4);
+    }
+
     std::printf("All OhMyDive-ESP32 host protocol & HID tests passed!\n");
     return 0;
 }

@@ -42,15 +42,20 @@ void publish_status()
 {
     auto st = ble::get_status();
     auto wifi = GetHAL().getWifiStatus();
-    char buf[384];
+    char buf[512];
     std::snprintf(
         buf, sizeof(buf),
         "{\"t\":\"status\",\"product\":\"OhMyDive-Click\",\"hw\":\"M5StopWatch-ESP32S3\","
-        "\"ble_connected\":%s,\"ble_encrypted\":%s,\"hid_ready\":%s,\"gatt_sub\":%s,"
-        "\"emergency_stopped\":%s,\"wifi\":%s,\"battery\":%u,\"actions\":%lu,\"heap\":%u}",
+        "\"ble_connected\":%s,\"ble_encrypted\":%s,\"hid_ready\":%s,"
+        "\"sub_touch\":%s,\"sub_kbd\":%s,\"sub_consumer\":%s,\"sub_mouse\":%s,"
+        "\"gatt_sub\":%s,\"emergency_stopped\":%s,\"wifi\":%s,\"battery\":%u,\"actions\":%lu,\"heap\":%u}",
         st.connected ? "true" : "false",
         st.encrypted ? "true" : "false",
         st.hid_ready ? "true" : "false",
+        st.sub_touch ? "true" : "false",
+        st.sub_kbd ? "true" : "false",
+        st.sub_consumer ? "true" : "false",
+        st.sub_mouse ? "true" : "false",
         st.gatt_subscribed ? "true" : "false",
         st.emergency_stopped ? "true" : "false",
         wifi.connected ? "true" : "false",

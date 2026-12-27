@@ -69,7 +69,6 @@ std::atomic<bool> g_cmd_subscribed{false};
 std::atomic<bool> g_hid_touch_sub{false};
 std::atomic<bool> g_hid_kbd_sub{false};
 std::atomic<bool> g_hid_consumer_sub{false};
-std::atomic<bool> g_hid_unicode_sub{false};
 std::atomic<bool> g_hid_mouse_sub{false};
 std::atomic<bool> g_emergency_stopped{false};
 std::atomic<bool> g_forget_requested{false};
@@ -82,7 +81,6 @@ uint8_t g_protocol_mode = 1; // 1 = Report Protocol
 uint16_t g_touch_handle = 0;
 uint16_t g_kbd_handle = 0;
 uint16_t g_consumer_handle = 0;
-uint16_t g_unicode_handle = 0;
 uint16_t g_mouse_handle = 0;
 uint16_t g_batt_handle = 0;
 uint16_t g_cmd_notify_handle = 0;
@@ -93,7 +91,6 @@ std::string g_ble_rx_buf;
 uint8_t g_ref_touch[2]    = {hid::kReportIdTouch, 0x01};
 uint8_t g_ref_kbd[2]      = {hid::kReportIdKeyboard, 0x01};
 uint8_t g_ref_consumer[2] = {hid::kReportIdConsumer, 0x01};
-uint8_t g_ref_unicode[2]  = {hid::kReportIdUnicode, 0x01};
 uint8_t g_ref_mouse[2]    = {hid::kReportIdMouse, 0x01};
 
 bool enqueue(QueueHandle_t q, const std::string& data, bool usb = false)
@@ -112,8 +109,8 @@ bool enqueue(QueueHandle_t q, const std::string& data, bool usb = false)
 
 int hid_info_cb(uint16_t, uint16_t, ble_gatt_access_ctxt* ctxt, void*)
 {
-    // bcdHID = 0x0111 (1.11), bCountryCode = 0x00, Flags = 0x02 (NormallyConnectable)
-    static constexpr uint8_t kHidInfo[4] = {0x11, 0x01, 0x00, 0x02};
+    // bcdHID = 0x0111 (1.11), bCountryCode = 0x00, Flags = 0x03 (RemoteWake | NormallyConnectable)
+    static constexpr uint8_t kHidInfo[4] = {0x11, 0x01, 0x00, 0x03};
     return os_mbuf_append(ctxt->om, kHidInfo, sizeof(kHidInfo)) == 0 ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
 }
 
@@ -144,10 +141,11 @@ int hid_proto_mode_cb(uint16_t, uint16_t, ble_gatt_access_ctxt* ctxt, void*)
     return BLE_ATT_ERR_UNLIKELY;
 }
 
-int hid_report_read_cb(uint16_t, uint16_t, ble_gatt_access_ctxt* ctxt, void*)
+int hid_report_read_cb(uint16_t, uint16_t, ble_gatt_access_ctxt* ctxt, void* arg)
 {
+    size_t len = std::min<size_t>(8, std::max<size_t>(1, reinterpret_cast<uintptr_t>(arg)));
     uint8_t zeros[8] = {};
-    return os_mbuf_append(ctxt->om, zeros, sizeof(zeros)) == 0 ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
+    return os_mbuf_append(ctxt->om, zeros, len) == 0 ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
 }
 
 int hid_report_ref_cb(uint16_t, uint16_t, ble_gatt_access_ctxt* ctxt, void* arg)
@@ -164,8 +162,8 @@ int dis_mfg_cb(uint16_t, uint16_t, ble_gatt_access_ctxt* ctxt, void*)
 
 int dis_pnp_cb(uint16_t, uint16_t, ble_gatt_access_ctxt* ctxt, void*)
 {
-    // Vendor ID Source = 0x02 (USB-IF), VID = 0x02E5 (Espressif), PID = 0x0DD1, Version = 0x0001
-    static constexpr uint8_t kPnpId[7] = {0x02, 0xE5, 0x02, 0xD1, 0x0D, 0x01, 0x00};
+    // Vendor ID Source = 0x02 (USB-IF), VID = 0x02E5 (Espressif), PID = 0x0DD1, Version = 0x0002
+    static constexpr uint8_t kPnpId[7] = {0x02, 0xE5, 0x02, 0xD1, 0x0D, 0x02, 0x00};
     return os_mbuf_append(ctxt->om, kPnpId, sizeof(kPnpId)) == 0 ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
 }
 
@@ -205,14 +203,13 @@ int cmd_access_cb(uint16_t, uint16_t, ble_gatt_access_ctxt* ctxt, void*)
     return os_mbuf_append(ctxt->om, kVer, sizeof(kVer) - 1) == 0 ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
 }
 
-// Descriptor arrays for the 5 HID Input Report characteristics
+// Descriptor arrays for the 4 HID Input Report characteristics
 ble_gatt_dsc_def g_dsc_touch[2]{};
 ble_gatt_dsc_def g_dsc_kbd[2]{};
 ble_gatt_dsc_def g_dsc_consumer[2]{};
-ble_gatt_dsc_def g_dsc_unicode[2]{};
 ble_gatt_dsc_def g_dsc_mouse[2]{};
 
-ble_gatt_chr_def g_hid_chrs[10]{};
+ble_gatt_chr_def g_hid_chrs[9]{};
 ble_gatt_chr_def g_dis_chrs[3]{};
 ble_gatt_chr_def g_bas_chrs[2]{};
 ble_gatt_chr_def g_cmd_chrs[3]{};
@@ -246,7 +243,6 @@ int gap_event_cb(ble_gap_event* event, void*)
         g_hid_touch_sub = false;
         g_hid_kbd_sub = false;
         g_hid_consumer_sub = false;
-        g_hid_unicode_sub = false;
         g_hid_mouse_sub = false;
         g_ble_rx_buf.clear();
         start_advertising();
@@ -264,12 +260,13 @@ int gap_event_cb(ble_gap_event* event, void*)
     case BLE_GAP_EVENT_SUBSCRIBE: {
         const uint16_t h = event->subscribe.attr_handle;
         const bool sub = event->subscribe.cur_notify != 0;
-        if (h == g_touch_handle) g_hid_touch_sub = sub;
-        else if (h == g_kbd_handle) g_hid_kbd_sub = sub;
-        else if (h == g_consumer_handle) g_hid_consumer_sub = sub;
-        else if (h == g_unicode_handle) g_hid_unicode_sub = sub;
-        else if (h == g_mouse_handle) g_hid_mouse_sub = sub;
-        else if (h == g_cmd_notify_handle) g_cmd_subscribed = sub;
+        const char* channel = "other";
+        if (h == g_touch_handle) { g_hid_touch_sub = sub; channel = "touch"; }
+        else if (h == g_kbd_handle) { g_hid_kbd_sub = sub; channel = "kbd"; }
+        else if (h == g_consumer_handle) { g_hid_consumer_sub = sub; channel = "consumer"; }
+        else if (h == g_mouse_handle) { g_hid_mouse_sub = sub; channel = "mouse"; }
+        else if (h == g_cmd_notify_handle) { g_cmd_subscribed = sub; channel = "cmd"; }
+        ESP_LOGI(kTag, "Subscribe channel=%s handle=%u notify=%d", channel, h, sub ? 1 : 0);
         break;
     }
 
@@ -325,11 +322,11 @@ void nimble_host_task(void*)
     nimble_port_freertos_deinit();
 }
 
-bool notify_hid_report(uint16_t attr_handle, const uint8_t* payload, size_t len)
+bool notify_hid_report(uint16_t attr_handle, const std::atomic<bool>& subscribed, const uint8_t* payload, size_t len)
 {
     if (g_emergency_stopped.load()) return false;
     uint16_t conn = g_conn_handle.load();
-    if (conn == BLE_HS_CONN_HANDLE_NONE || !g_encrypted.load()) return false;
+    if (conn == BLE_HS_CONN_HANDLE_NONE || !g_encrypted.load() || !subscribed.load()) return false;
     os_mbuf* om = ble_hs_mbuf_from_flat(payload, len);
     if (!om) return false;
     int rc = ble_gatts_notify_custom(conn, attr_handle, om);
@@ -401,7 +398,6 @@ void configure_gatt_tables()
     set_ref_dsc(g_dsc_touch, g_ref_touch);
     set_ref_dsc(g_dsc_kbd, g_ref_kbd);
     set_ref_dsc(g_dsc_consumer, g_ref_consumer);
-    set_ref_dsc(g_dsc_unicode, g_ref_unicode);
     set_ref_dsc(g_dsc_mouse, g_ref_mouse);
 
     // HID Service characteristics
@@ -417,20 +413,20 @@ void configure_gatt_tables()
     set_chr(g_hid_chrs[2], &kUuidChrCtrlPt.u, hid_ctrl_pt_cb, BLE_GATT_CHR_F_WRITE_NO_RSP);
     set_chr(g_hid_chrs[3], &kUuidChrProtoMode.u, hid_proto_mode_cb, BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_WRITE_NO_RSP);
 
-    auto set_report_chr = [](ble_gatt_chr_def& chr, ble_gatt_dsc_def* dsc, uint16_t* handle) {
+    auto set_report_chr = [](ble_gatt_chr_def& chr, ble_gatt_dsc_def* dsc, uint16_t* handle, size_t report_len) {
         chr = {};
         chr.uuid = &kUuidChrReport.u;
         chr.access_cb = hid_report_read_cb;
+        chr.arg = reinterpret_cast<void*>(static_cast<uintptr_t>(report_len));
         chr.descriptors = dsc;
         chr.flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_NOTIFY | BLE_GATT_CHR_F_READ_ENC;
         chr.val_handle = handle;
     };
-    set_report_chr(g_hid_chrs[4], g_dsc_touch, &g_touch_handle);
-    set_report_chr(g_hid_chrs[5], g_dsc_kbd, &g_kbd_handle);
-    set_report_chr(g_hid_chrs[6], g_dsc_consumer, &g_consumer_handle);
-    set_report_chr(g_hid_chrs[7], g_dsc_unicode, &g_unicode_handle);
-    set_report_chr(g_hid_chrs[8], g_dsc_mouse, &g_mouse_handle);
-    g_hid_chrs[9] = {};
+    set_report_chr(g_hid_chrs[4], g_dsc_touch, &g_touch_handle, 7);
+    set_report_chr(g_hid_chrs[5], g_dsc_kbd, &g_kbd_handle, 8);
+    set_report_chr(g_hid_chrs[6], g_dsc_consumer, &g_consumer_handle, 2);
+    set_report_chr(g_hid_chrs[7], g_dsc_mouse, &g_mouse_handle, 4);
+    g_hid_chrs[8] = {};
 
     // Device Information Service
     set_chr(g_dis_chrs[0], &kUuidChrMfgName.u, dis_mfg_cb, BLE_GATT_CHR_F_READ);
@@ -499,7 +495,11 @@ Status get_status()
     Status s{};
     s.connected = g_conn_handle.load() != BLE_HS_CONN_HANDLE_NONE;
     s.encrypted = g_encrypted.load();
-    s.hid_ready = s.connected && s.encrypted && (g_hid_touch_sub.load() || g_hid_kbd_sub.load() || g_hid_mouse_sub.load());
+    s.sub_touch = g_hid_touch_sub.load();
+    s.sub_kbd = g_hid_kbd_sub.load();
+    s.sub_consumer = g_hid_consumer_sub.load();
+    s.sub_mouse = g_hid_mouse_sub.load();
+    s.hid_ready = s.connected && s.encrypted && (s.sub_touch || s.sub_kbd || s.sub_consumer || s.sub_mouse);
     s.gatt_subscribed = g_cmd_subscribed.load();
     s.emergency_stopped = g_emergency_stopped.load();
     s.actions_sent = g_actions_sent.load();
@@ -543,9 +543,9 @@ bool send_tap(double x_norm, double y_norm, int hold_ms)
 {
     auto down = hid::pack_touch_report(true, x_norm, y_norm, 0);
     auto up = hid::pack_touch_report(false, x_norm, y_norm, 0);
-    if (!notify_hid_report(g_touch_handle, down.data(), down.size())) return false;
+    if (!notify_hid_report(g_touch_handle, g_hid_touch_sub, down.data(), down.size())) return false;
     vTaskDelay(pdMS_TO_TICKS(std::max(20, hold_ms)));
-    bool ok = notify_hid_report(g_touch_handle, up.data(), up.size());
+    bool ok = notify_hid_report(g_touch_handle, g_hid_touch_sub, up.data(), up.size());
     if (ok) g_actions_sent.fetch_add(1);
     return ok;
 }
@@ -562,18 +562,18 @@ bool send_swipe(double from_x, double from_y, double to_x, double to_y, int dura
     for (int i = 0; i <= kSteps; ++i) {
         if (g_emergency_stopped.load()) {
             auto release = hid::pack_touch_report(false, to_x, to_y, 0);
-            notify_hid_report(g_touch_handle, release.data(), release.size());
+            notify_hid_report(g_touch_handle, g_hid_touch_sub, release.data(), release.size());
             return false;
         }
         double t = static_cast<double>(i) / static_cast<double>(kSteps);
         double cx = from_x + (to_x - from_x) * t;
         double cy = from_y + (to_y - from_y) * t;
         auto pkt = hid::pack_touch_report(true, cx, cy, 0);
-        if (!notify_hid_report(g_touch_handle, pkt.data(), pkt.size())) return false;
+        if (!notify_hid_report(g_touch_handle, g_hid_touch_sub, pkt.data(), pkt.size())) return false;
         vTaskDelay(pdMS_TO_TICKS(step_delay));
     }
     auto up = hid::pack_touch_report(false, to_x, to_y, 0);
-    bool ok = notify_hid_report(g_touch_handle, up.data(), up.size());
+    bool ok = notify_hid_report(g_touch_handle, g_hid_touch_sub, up.data(), up.size());
     if (ok) g_actions_sent.fetch_add(1);
     return ok;
 }
@@ -591,9 +591,9 @@ bool send_hotkey(const std::vector<std::string>& keys)
     }
     auto press = hid::pack_keyboard_report(modifiers, keycode);
     auto release = hid::pack_keyboard_report(0, 0);
-    if (!notify_hid_report(g_kbd_handle, press.data(), press.size())) return false;
+    if (!notify_hid_report(g_kbd_handle, g_hid_kbd_sub, press.data(), press.size())) return false;
     vTaskDelay(pdMS_TO_TICKS(45));
-    bool ok = notify_hid_report(g_kbd_handle, release.data(), release.size());
+    bool ok = notify_hid_report(g_kbd_handle, g_hid_kbd_sub, release.data(), release.size());
     if (ok) g_actions_sent.fetch_add(1);
     return ok;
 }
@@ -602,31 +602,31 @@ bool send_home()
 {
     auto press = hid::pack_consumer_report(hid::kConsumerHome);
     auto release = hid::pack_consumer_report(0x0000);
-    if (!notify_hid_report(g_consumer_handle, press.data(), press.size())) return false;
+    if (!notify_hid_report(g_consumer_handle, g_hid_consumer_sub, press.data(), press.size())) return false;
     vTaskDelay(pdMS_TO_TICKS(45));
-    bool ok = notify_hid_report(g_consumer_handle, release.data(), release.size());
+    bool ok = notify_hid_report(g_consumer_handle, g_hid_consumer_sub, release.data(), release.size());
     if (ok) g_actions_sent.fetch_add(1);
     return ok;
 }
 
 bool send_text_unicode(const std::string& utf8_text)
 {
-    auto units = hid::utf8_to_utf16(utf8_text);
-    if (units.empty()) return true;
-    auto zero = hid::pack_unicode_report(0x0000);
-    for (uint16_t u : units) {
+    if (utf8_text.empty()) return true;
+    auto release = hid::pack_keyboard_report(0, 0);
+    size_t typed = 0;
+    for (unsigned char uc : utf8_text) {
         if (g_emergency_stopped.load()) return false;
-        if (u == '\n') {
-            send_hotkey({"enter"});
-            vTaskDelay(pdMS_TO_TICKS(18));
-            continue;
-        }
-        auto pkt = hid::pack_unicode_report(u);
-        if (!notify_hid_report(g_unicode_handle, pkt.data(), pkt.size())) return false;
-        vTaskDelay(pdMS_TO_TICKS(12));
-        notify_hid_report(g_unicode_handle, zero.data(), zero.size());
-        vTaskDelay(pdMS_TO_TICKS(10));
+        if (uc >= 0x80) continue; // Non-ASCII is pasted by iOS App via clipboard + Cmd+V
+        uint8_t mod = 0, code = 0;
+        if (!hid::lookup_ascii_key(static_cast<char>(uc), mod, code)) continue;
+        auto press = hid::pack_keyboard_report(mod, code);
+        if (!notify_hid_report(g_kbd_handle, g_hid_kbd_sub, press.data(), press.size())) return false;
+        vTaskDelay(pdMS_TO_TICKS(18));
+        notify_hid_report(g_kbd_handle, g_hid_kbd_sub, release.data(), release.size());
+        vTaskDelay(pdMS_TO_TICKS(14));
+        ++typed;
     }
+    if (typed == 0) return false;
     g_actions_sent.fetch_add(1);
     return true;
 }
