@@ -15,6 +15,7 @@
 - [KV-Cache-Friendly Context Governance](macos/context-kv-cache.md) — `ContextProjection` batch pruning, prefix-cache preservation, and HTTP 413 automatic image shrink.
 - [Computer Use Action Audit](macos/computer-use-action-audit.md) — Cross-industry CUA action comparison and OhMyDive verification/grounding roadmap.
 - [Full-Duplex Local Voice Pipeline](macos/duplex-voice.md) — On-device `Qwen3-ASR-1.7B` + `Qwen-Audio-3.1-Jev-Tiny` ONNX turn-taking and barge-in guide.
+- [Control an iPhone from the Mac](macos/iphone-control.md) — Setup, manual input, tasks on the phone and what is not supported (in Chinese).
 - [Development Plan](macos/development-plan.md) — Historical macOS milestones and engineering checklist.
 
 ## iOS Companion & ESP32 Hardware (`apps/ios`, `firmware/esp32-stopwatch`)

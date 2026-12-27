@@ -4,9 +4,12 @@ on:
     branches: [claude/project-thread-g6pj7t]
 permissions:
   contents: read
+concurrency:
+  group: tmp-macos
+  cancel-in-progress: true
 jobs:
   swift:
-    runs-on: macos-15
+    runs-on: macos-26
     steps:
       - uses: actions/checkout@v4
       - run: swift --version

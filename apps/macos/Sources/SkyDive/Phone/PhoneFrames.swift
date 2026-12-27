@@ -9,7 +9,6 @@ final class PhoneFrames: @unchecked Sendable {
     /// What the capture delivers. Only read after it is made.
     struct Frame: @unchecked Sendable {
         let buffer: CVPixelBuffer
-        let time: TimeInterval
     }
 
     let layer = AVSampleBufferDisplayLayer()
@@ -26,7 +25,7 @@ final class PhoneFrames: @unchecked Sendable {
 
     /// Capture queue.
     func show(_ buffer: CVPixelBuffer, at time: CMTime) {
-        newest.withLockUnchecked { $0 = Frame(buffer: buffer, time: ProcessInfo.processInfo.systemUptime) }
+        newest.withLockUnchecked { $0 = Frame(buffer: buffer) }
         guard let format = try? CMVideoFormatDescription(imageBuffer: buffer),
               let sample = try? CMSampleBuffer(
                 imageBuffer: buffer, formatDescription: format,

@@ -22,6 +22,10 @@ There is no ready-made download yet, so for now you start it from the source cod
 
 Voice control is optional and needs extra setup. See the [voice guide](macos/duplex-voice.md) (in Chinese).
 
+## Control an iPhone from your Mac
+
+Connect the iPhone with a cable, then choose 操作 iPhone (Use iPhone) from the menu at the top right of the panel. It needs some setup. See the [iPhone guide](macos/iphone-control.md) (in Chinese).
+
 ## Use it with other AI tools
 
 While the Mac app is running, AI tools on the same Mac that support MCP (a common way for AI apps to use other apps) can hand desktop tasks to it at `http://127.0.0.1:18791/mcp`. It refuses requests from them that target terminals or password managers. See the [integration guide](../skills/workbuddy-ohmydive/SKILL.md).

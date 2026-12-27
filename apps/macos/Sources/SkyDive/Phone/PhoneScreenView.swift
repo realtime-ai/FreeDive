@@ -44,6 +44,7 @@ final class PhoneScreenNSView: NSView {
         setAccessibilityElement(true)
         setAccessibilityRole(.image)
         setAccessibilityLabel("iPhone 画面")
+        addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect], owner: self))
         phone.onMark = { [weak self] in self?.show($0) }
     }
 
@@ -161,6 +162,9 @@ final class PhoneScreenNSView: NSView {
         waitForWheel()
     }
 
+    /// Once the pointer has left, the end of a scroll does not arrive here any more.
+    override func mouseExited(with event: NSEvent) { endScroll(.ended) }
+
     private func endScroll(_ phase: PhoneScrollGesture.Phase) {
         scrollEnd?.cancel()
         phone.scroll(scroll.handle(phase, dx: 0, dy: 0, anchor: .zero, viewSize: bounds.size,
@@ -242,6 +246,12 @@ final class PhoneScreenNSView: NSView {
         return true
     }
 
+    /// Return, delete, arrows and the rest that is no text, as the input method hands it back.
+    override func doCommand(by selector: Selector) {
+        guard let event = pendingKey, let usage = PhoneKeyMap.usage(keyCode: event.keyCode) else { return }
+        phone.chord(Array(PhoneKeyMap.modifiers(event.modifierFlags.subtracting(.command))), usage)
+    }
+
     /// Pinyin and the like. A plain keyboard layout is none.
     private var usesInputMethod: Bool {
         guard let source = TISCopyCurrentKeyboardInputSource()?.takeRetainedValue(),
@@ -252,7 +262,7 @@ final class PhoneScreenNSView: NSView {
 
 // MARK: - Input method
 
-extension PhoneScreenNSView: @preconcurrency NSTextInputClient {
+extension PhoneScreenNSView: NSTextInputClient {
     func insertText(_ string: Any, replacementRange: NSRange) {
         let text = (string as? NSAttributedString)?.string ?? string as? String ?? ""
         let wasComposing = !marked.isEmpty
@@ -264,12 +274,6 @@ extension PhoneScreenNSView: @preconcurrency NSTextInputClient {
         } else {
             phone.insert(text)
         }
-    }
-
-    /// Return, delete, arrows and the rest that is no text.
-    override func doCommand(by selector: Selector) {
-        guard let event = pendingKey, let usage = PhoneKeyMap.usage(keyCode: event.keyCode) else { return }
-        phone.chord(Array(PhoneKeyMap.modifiers(event.modifierFlags.subtracting(.command))), usage)
     }
 
     func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) {
