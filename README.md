@@ -1,11 +1,11 @@
 <p align="center">
-  <img src="Assets/OhMyDive-logo.png" alt="OhMyDive Logo" width="128" />
+  <img src="apps/macos/Assets/OhMyDive-logo.png" alt="OhMyDive Logo" width="128" />
 </p>
 
 <h1 align="center">OhMyDive</h1>
 
 <p align="center">
-  <strong>Real-time macOS Computer Use Assistant &amp; Cross-Platform Shared <code>LiveHarness</code> Core</strong>
+  <strong>Real-time Multi-Platform Computer Use Monorepo — macOS, iOS 27+, ESP32-S3 BLE HID Hardware &amp; MQTT v5.0 Realtime Gateway</strong>
 </p>
 
 <p align="center">
@@ -14,106 +14,91 @@
 
 ---
 
-OhMyDive is a real-time desktop Computer Use agent designed for low-latency human–AI co-piloting. It combines continuous 8 FPS screen perception, Accessibility (AX) grounding, streamed multi-action bursts with local emergency brakes, on-device full-duplex voice input, a local MCP server for external coding agents, and a standalone Swift `LiveHarness` core shared across macOS and iOS.
+**OhMyDive** is a unified monorepo for low-latency, human–AI co-piloting across desktop, mobile, companion hardware, and real-time backend infrastructure. All Apple clients share a standalone Foundation-only Swift `LiveHarness` core while keeping OS perception, UI, and input safety strictly native.
 
-## Highlights
+## Modules at a Glance
 
-- **8 FPS Perception & Change Gating (`ScreenChangeStream` + `ChangeGate`)**
-  - Uses `ScreenCaptureKit` at 8 FPS with active-window smart cropping, multi-display auto-tracking, IOKit sleep assertion (`PowerAssertion`), and bounded exponential-backoff stream recovery (`CaptureRecoveryPolicy`).
-- **Streamed Bursts + 4 Local Emergency Brakes (`StreamedPlanner` + `BurstBrakeGuard`)**
-  - Executes the first streamed action immediately at Time-To-First-Action and chains up to 5 deterministic steps per turn, guarding every chained action (steps 2–5) with 4 hard brakes:
-    1. Focus verification (blocks blind typing if focus is non-editable or unknown)
-    2. Unexpected permission dialog / modal popup detection
-    3. Foreground window steal protection
-    4. Sensitive action isolation (send / post / delete / pay / chat-submit never piggybacks in a burst)
-- **On-Demand Screenshots & Compound Verification (`ScreenshotPolicy` + `VerificationReceipt`)**
-  - Skips full-screen images when safe (scriptable Step 1, verified `exit=0` + `VERIFY:` shell receipts, AX focused-field read-back, and identical frame-hash dedup) while automatically enforcing fresh visual frames on visual-only / no-control-tree surfaces, errors, popups, app switches, or explicit `screenshot` requests.
-- **KV-Cache-Friendly Context Governance & Unlimited Long-Run Watchdog**
-  - `ContextProjection` maintains a 32K working budget with 50% → 30% hysteresis batch pruning to preserve LLM prefix cache hits, plus automatic HTTP 413 image shrink.
-  - Replaces rigid step ceilings with a pinned, never-pruned `ProgressBoard` and a two-tier `ProgressWatchdog` (auto strategy switch → graceful human hand-off) that catches oscillations, frozen UIs, and consecutive failures.
-- **Foreground Human–AI Co-Pilot (`CoPilotGuard` + `TakeoverMonitor`)**
-  - Synthetic mouse/keyboard events carry a private tag: physical mouse movement, clicks, scrolling, or keystrokes immediately release held inputs, cancel in-flight LLM streams, yield control to the user, and resume on a fresh frame once the user settles.
-  - Double-`Esc` always hard-stops immediately; macOS Secure Event Input / password fields automatically pause injection.
-- **Multi-Turn Conversation & Mid-Task Steering (`MultiTurnSession`)**
-  - Send new instructions mid-run to immediately supersede in-flight inference while preserving executed facts and continuing from the live screen.
-- **On-Device Full-Duplex Voice & Local MCP Server**
-  - Local `Qwen3-ASR-1.7B` streaming speech recognition paired with `Qwen-Audio-3.1-Jev-Tiny` ONNX turn-taking detection (`VoiceRuntime/`).
-  - Built-in local MCP HTTP endpoint (`http://127.0.0.1:18791/mcp`) so external coding/workspace agents can inspect and operate desktop apps closed-loop (`scripts/ohmydive-mcp.py`, `skills/workbuddy-ohmydive/SKILL.md`).
+| Module | Path | Stack | What It Does |
+| --- | --- | --- | --- |
+| **Shared Core** | [`packages/LiveHarness`](packages/LiveHarness/) | Swift 5.10+ / Foundation-only | Cross-platform agent harness (`TaskPolicy`, `StepCapabilities`, `MultiTurnSession`, `DualLoopState`, `ProgressBoard`, `ProgressWatchdog`, `DeviceActionExecuting`) shared by macOS and iOS |
+| **macOS App** | [`apps/macos`](apps/macos/) | SwiftPM (macOS 14+) + Python/MLX | 8 FPS `ScreenCaptureKit` + AX grounding, streamed bursts with 4 local brakes, foreground co-pilot yielding, KV-cache pruning, on-device Qwen3-ASR + Jev-Tiny voice, local MCP HTTP server |
+| **iOS Companion** | [`apps/ios`](apps/ios/) | Swift 6 / SwiftUI (iOS 27+) | App Store-compliant in-process `ScreenCaptureKit` (no BroadcastExtension), Deep-Dive Liquid Glass UI, Live Activity, shared `LiveHarness` bridge, CoreBluetooth ESP32 controller & Demo simulator |
+| **ESP32 Firmware** | [`firmware/esp32-stopwatch`](firmware/esp32-stopwatch/) | ESP-IDF 5.5+ / C++20 / NimBLE | M5Stack StopWatch (ESP32-S3R8) driverless composite BLE HOGP HID (Touch `0x0D` + Keyboard + Consumer + Unicode `0x10` + Mouse) + GATT command service + physical A/B safety buttons |
+| **Realtime Gateway** | [`server/sky-mqtt`](server/sky-mqtt/) | Go 1.23 / MQTT v5.0 / Protobuf | Dual-lane (`:rt` / `:media`) HoL-free gateway (`mochi-mqtt/v2`), 20ms audio jitter ring, event-driven Keyframe/Deltaframe compositor + PLI self-healing, Zstd AX store, Class 0/1/2 business ACK |
+| **Orchestration Server** | [`server/sky-server`](server/sky-server/) | Architecture + Reference Probes | Low-latency multi-turn foreground conversation & crash-recoverable async long-task design (SQLite WAL leases, fencing epochs, Pi agent isolation probes) |
+| **Interop Tests** | [`tests/apple-interop`](tests/apple-interop/) | Swift 6 Testing | Cross-package contract tests verifying `packages/LiveHarness` ↔ `apps/ios/Packages/OhMyDiveCore` |
+| **Docs & Skills** | [`docs/`](docs/), [`skills/`](skills/) | Markdown | Unified architecture specs ([index](docs/README.md)) and WorkBuddy / MCP integration skill |
 
-## Architecture & Repository Layout
+## Repository Structure
 
 ```text
 OhMyDive/
-├── Packages/LiveHarness/       # Standalone Swift package (macOS 14+ / iOS 17+, Foundation-only)
-│   ├── Sources/LiveHarness/    # TaskPolicy, StepCapabilities, DeviceActionExecuting, AgentAction,
-│   │                           # MultiTurnSession, DualLoopCoordinator, ProgressBoard, ProgressWatchdog
-│   └── Tests/LiveHarnessTests/
-├── Sources/
-│   ├── DiveCore/               # ContextProjection, ScreenshotPolicy, BurstBrakeGuard, CoPilotGuard,
-│   │                           # SafetyPolicy, StreamedPlanner, DeepSeekClient, MCPCore, ComputerMemory
-│   └── SkyDive/                # macOS app, floating panel, screen overlay, voice bridge
-│       ├── MacPlatform/        # MacCaptureSession, MacActionExecutor, EngineConfig
-│       ├── Runtime/            # PlannerTransport (warm HTTP/2 pool & instant cancellation)
-│       ├── MCP/                # LocalHTTPServer & MCPBridge
-│       └── ModelCredentials.swift  # Runtime env-var credential lookup (no embedded keys)
-├── VoiceRuntime/               # Local Qwen3-ASR + Qwen-Audio-Jev ONNX voice pipeline
-├── Tests/
-│   ├── DiveCoreTests/          # Core unit tests
-│   ├── VoiceTests/             # Python voice pipeline unit tests
-│   └── AppleInterop/           # Opt-in cross-package contract test with OhMyDive-iOS
-├── docs/                       # Architecture notes (KV-cache, action audit, duplex voice, etc.)
-├── scripts/                    # Packaging, model setup, benchmarks, MCP bridge, verification scripts
-└── skills/                     # WorkBuddy / MCP integration skill definitions
+├── Makefile                        # Unified test & build commands across all modules
+├── packages/
+│   └── LiveHarness/                # Standalone shared Swift core (macOS 14+ / iOS 17+)
+├── apps/
+│   ├── macos/                      # macOS Computer Use app, VoiceRuntime, DiveCoreTests, VoiceTests, packaging scripts
+│   └── ios/                        # iOS 27+ Mobile Companion (App, WidgetExtension, OhMyDiveCore, OhMyDiveUI, XcodeGen)
+├── firmware/
+│   └── esp32-stopwatch/            # M5Stack StopWatch ESP32-S3R8 BLE HID + GATT firmware & host C++ tests
+├── server/
+│   ├── sky-mqtt/                   # Go 1.23 MQTT v5.0 multimodal gateway, dual-lane Go SDK & proto/protocol.proto
+│   └── sky-server/                 # Async orchestration reference probes (SQLite WAL recovery & Pi isolation)
+├── tests/
+│   └── apple-interop/              # LiveHarness <-> OhMyDiveCore cross-platform contract suite
+├── docs/
+│   ├── README.md                   # Complete documentation index
+│   ├── architecture/               # multi-platform-harness, sky-server, sky-mqtt-protocol, interaction-architecture
+│   ├── macos/                      # context-kv-cache, computer-use-action-audit, duplex-voice, development-plan
+│   └── ios/                        # product-and-ui-spec
+├── scripts/
+│   └── check-all.sh                # One-command full monorepo test runner
+└── skills/
+    └── workbuddy-ohmydive/         # External coding-agent MCP skill definition
 ```
 
-See [Packages/LiveHarness/README.md](Packages/LiveHarness/README.md) for the shared macOS / iOS harness contract and [docs/context-kv-cache.md](docs/context-kv-cache.md) / [docs/duplex.md](docs/duplex.md) for deep dives.
+## Key Highlights
 
-## Requirements & Quick Start
+- **Shared Capability & Safety Contract (`packages/LiveHarness`)** — Every observation recomputes `StepCapabilities` from `TaskPolicy` + `DeviceProfile` + live `ObservationEvidence`, guaranteeing read-only guide mode can never emit input, visual-only / peripheral surfaces execute single-step verified actions, and emergency stops drop all pending work immediately.
+- **macOS Real-Time Co-Pilot (`apps/macos`)** — 8 FPS change-gated perception, on-demand screenshots + `VERIFY:` receipts, 5-step streamed bursts with 4 local emergency brakes (`BurstBrakeGuard`), polite human-input yield (`CoPilotGuard`), KV-cache hysteresis pruning (`ContextProjection`), pinned `ProgressBoard` + `ProgressWatchdog`, local Qwen3-ASR + Jev-Tiny voice, and a local MCP server (`http://127.0.0.1:18791/mcp`).
+- **iOS 27+ & ESP32-S3 Hardware Loop (`apps/ios` + `firmware/esp32-stopwatch`)** — In-process `ScreenCaptureKit` screen awareness paired with an M5Stack StopWatch presenting standard composite BLE HID + custom GATT control (`ESP32WireProtocol`), physical Button B hard-stop, physical Button A high-risk approval, and disconnect zero-replay recovery.
+- **Dual-Lane Multimodal Transport & Async Orchestration (`server/sky-mqtt` + `server/sky-server`)** — Separates 20ms audio & control/ACK (`:rt`) from event-driven Keyframe/Deltaframe screen & Zstd AX streams (`:media`) to eliminate TCP Head-of-Line blocking, paired with the `sky-server` architecture for crash-recoverable background tasks.
 
-- **OS & Toolchain**: macOS 14+ with Swift 5.10 / Swift 6 toolchain (Apple Silicon recommended for local MLX ASR).
-- **Permissions**: Screen Recording & Accessibility permissions for macOS desktop control (or Screen Recording only for Guide mode).
+## Quick Start
 
-### 1. Run Tests & Build
+### Verify the Entire Monorepo
 
 ```sh
-# Main macOS package tests
-swift test
+# Run all Swift, iOS syntax, Apple Interop, ESP32 host C++, Go (-race), and Python probes
+make check
 
-# Shared cross-platform LiveHarness package tests
-swift test --package-path Packages/LiveHarness
-
-# Optional: Python voice runtime unit tests (uses configured voice venv)
-scripts/check-voice.sh
-
-# Optional: macOS/iOS interop contract test (requires sibling OhMyDive-iOS or OHMYDIVE_IOS_CORE_PATH)
-swift test --package-path Tests/AppleInterop
-
-# Release build
-swift build -c release
+# Include macOS release build
+make check-all
 ```
 
-### 2. Configure API Key at Runtime
-
-No API keys are embedded in source code or release bundles. Provide your key via environment variable (or save it to macOS Keychain from the in-app settings panel):
+### Run Individual Modules
 
 ```sh
+# Shared LiveHarness Swift package
+swift test --package-path packages/LiveHarness
+
+# macOS app tests & launch (runtime API key via env var or Keychain — no keys embedded)
+swift test --package-path apps/macos
 export DEEPSEEK_API_KEY="your-api-key"
-swift run SkyDive
-```
+swift run --package-path apps/macos SkyDive
 
-### 3. Build & Package `OhMyDive.app`
+# iOS 27+ core tests, UI build, iOS syntax check, or native macOS SwiftUI preview
+./apps/ios/scripts/check-all.sh
+swift run --package-path apps/ios/Packages/OhMyDiveUI OhMyDivePreview
 
-```sh
-# Optional: prepare on-device Qwen3-ASR & Jev-Tiny ONNX voice runtime
-scripts/setup-omni-asr.sh
-python3 scripts/setup-asr-model.py
-python3 scripts/setup-jev-model.py
+# ESP32 StopWatch host C++20 protocol tests (and ESP-IDF firmware build)
+./firmware/esp32-stopwatch/scripts/test_host.sh
 
-# Build and sign dist/OhMyDive.app (uses ad-hoc signing by default; override with OHMYDIVE_SIGN_IDENTITY)
-scripts/package.sh
+# Go MQTT v5.0 gateway tests & local demo
+cd server/sky-mqtt && go test -race -v ./...
 ```
 
 ## License & Third-Party Notices
 
-- Core project code is licensed under the [MIT License](LICENSE).
-- Third-party components and assets (including `VoiceRuntime/LICENSE` under MIT and Bibata Modern Classic cursor assets in `Sources/SkyDive/BibataCursor.swift` under GPL-3.0) are documented in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+- First-party code is licensed under the [MIT License](LICENSE).
+- Third-party components and assets (including `VoiceRuntime` under MIT, Bibata cursor assets in `apps/macos/Sources/SkyDive/BibataCursor.swift` under GPL-3.0, upstream M5Stack StopWatch build references, and Go module dependencies) are documented in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

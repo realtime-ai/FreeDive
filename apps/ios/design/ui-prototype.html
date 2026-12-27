@@ -1,0 +1,1378 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>OhMyDive Mobile (iOS) — 可交互 UI 原型与功能设计</title>
+  <style>
+    :root {
+      --page-bg: #080d1a;
+      --panel-bg: #11192e;
+      --panel-border: rgba(148, 163, 184, 0.16);
+      --text-main: #f1f5f9;
+      --text-muted: #94a3b8;
+      --brand-deep: #0b2c6b;
+      --brand-blue: #1860c7;
+      --brand-cyan: #38bdf8;
+      --brand-aqua: #2dd4bf;
+      --ok: #10b981;
+      --warn: #f59e0b;
+      --danger: #ef4444;
+    }
+    * { box-sizing: border-box; }
+    html, body { margin: 0; padding: 0; overflow-x: hidden; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "SF Pro Display", "Helvetica Neue", sans-serif;
+      background:
+        radial-gradient(900px 500px at 15% -5%, rgba(24, 96, 199, 0.28), transparent 60%),
+        radial-gradient(700px 450px at 88% 8%, rgba(45, 212, 191, 0.14), transparent 55%),
+        var(--page-bg);
+      color: var(--text-main);
+      line-height: 1.6;
+      padding: 24px 16px 64px;
+    }
+    .wrap { max-width: 1180px; margin: 0 auto; }
+
+    /* Top Header & Interactive Controls */
+    .topbar {
+      background: rgba(17, 25, 46, 0.85);
+      border: 1px solid var(--panel-border);
+      border-radius: 20px;
+      padding: 20px 24px;
+      margin-bottom: 22px;
+      backdrop-filter: blur(14px);
+    }
+    .brand-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 14px;
+      margin-bottom: 14px;
+    }
+    .brand-left { display: flex; align-items: center; gap: 12px; }
+    .brand-left img { width: 42px; height: 42px; border-radius: 11px; box-shadow: 0 6px 18px rgba(56, 189, 248, 0.25); }
+    .brand-left h1 { margin: 0; font-size: 20px; letter-spacing: -0.02em; }
+    .brand-left p { margin: 2px 0 0; font-size: 13px; color: var(--text-muted); }
+
+    .controls {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: center;
+    }
+    .ctrl-group {
+      display: inline-flex;
+      background: rgba(8, 13, 26, 0.7);
+      border: 1px solid var(--panel-border);
+      border-radius: 11px;
+      padding: 3px;
+      gap: 3px;
+      flex-wrap: wrap;
+    }
+    .ctrl-btn {
+      appearance: none;
+      border: none;
+      background: transparent;
+      color: #cbd5e1;
+      font-size: 12.5px;
+      font-weight: 500;
+      padding: 6px 11px;
+      border-radius: 8px;
+      cursor: pointer;
+      transition: all 0.18s ease;
+    }
+    .ctrl-btn:hover { color: #fff; background: rgba(255,255,255,0.06); }
+    .ctrl-btn.active {
+      background: linear-gradient(135deg, #1860c7, #0284c7);
+      color: #fff;
+      box-shadow: 0 2px 10px rgba(24, 96, 199, 0.45);
+    }
+    .action-btn {
+      appearance: none;
+      border: 1px solid rgba(56, 189, 248, 0.35);
+      background: rgba(56, 189, 248, 0.1);
+      color: #7dd3fc;
+      font-size: 12.5px;
+      font-weight: 600;
+      padding: 7px 12px;
+      border-radius: 10px;
+      cursor: pointer;
+      transition: all 0.18s ease;
+    }
+    .action-btn:hover { background: rgba(56, 189, 248, 0.2); color: #fff; }
+    .action-btn.amber {
+      border-color: rgba(245, 158, 11, 0.4);
+      background: rgba(245, 158, 11, 0.12);
+      color: #fcd34d;
+    }
+    .action-btn.green {
+      border-color: rgba(16, 185, 129, 0.4);
+      background: rgba(16, 185, 129, 0.12);
+      color: #6ee7b7;
+    }
+
+    /* Main Split Grid */
+    .workspace {
+      display: grid;
+      grid-template-columns: 380px 1fr;
+      gap: 26px;
+      align-items: start;
+    }
+    @media (max-width: 900px) {
+      .workspace { grid-template-columns: 1fr; }
+      .phone-col { display: flex; justify-content: center; }
+    }
+
+    /* iPhone 16 Pro Shell */
+    .phone-frame {
+      width: 356px;
+      max-width: 100%;
+      height: 740px;
+      border-radius: 48px;
+      padding: 11px;
+      background: linear-gradient(145deg, #334155, #0f172a 45%, #1e293b);
+      box-shadow: 0 30px 70px rgba(0, 0, 0, 0.65), inset 0 0 0 1.5px rgba(255, 255, 255, 0.18);
+      position: relative;
+      user-select: none;
+    }
+    .phone-screen {
+      width: 100%;
+      height: 100%;
+      border-radius: 38px;
+      overflow: hidden;
+      position: relative;
+      display: flex;
+      flex-direction: column;
+      transition: background 0.25s ease, color 0.25s ease;
+    }
+
+    /* Light & Dark Phone Themes */
+    .phone-screen.theme-light {
+      --p-bg: #f4f7fb;
+      --p-surface: #ffffff;
+      --p-surface-2: #eaf1fb;
+      --p-border: rgba(15, 23, 42, 0.08);
+      --p-text: #0f172a;
+      --p-muted: #64748b;
+      --p-pill-bg: rgba(255, 255, 255, 0.88);
+      --p-tab-bg: rgba(255, 255, 255, 0.92);
+      --p-bubble-ai: #ffffff;
+      --p-bubble-user: linear-gradient(135deg, #1860c7, #0284c7);
+    }
+    .phone-screen.theme-dark {
+      --p-bg: #070d1c;
+      --p-surface: #111b33;
+      --p-surface-2: #172546;
+      --p-border: rgba(148, 163, 184, 0.14);
+      --p-text: #f1f5f9;
+      --p-muted: #94a3b8;
+      --p-pill-bg: rgba(17, 27, 51, 0.88);
+      --p-tab-bg: rgba(11, 18, 36, 0.92);
+      --p-bubble-ai: #131f3b;
+      --p-bubble-user: linear-gradient(135deg, #1d6fe2, #0ea5e9);
+    }
+    .phone-screen { background: var(--p-bg); color: var(--p-text); }
+
+    /* iOS Status Bar + Dynamic Island */
+    .ios-status {
+      height: 50px;
+      padding: 12px 22px 0;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 12.5px;
+      font-weight: 600;
+      position: relative;
+      z-index: 30;
+      flex-shrink: 0;
+    }
+    .ios-time {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+    }
+    .rec-badge {
+      display: none;
+      background: #ef4444;
+      color: #fff;
+      font-size: 10px;
+      padding: 1px 6px;
+      border-radius: 999px;
+      font-weight: 700;
+      animation: pulse 1.8s infinite;
+    }
+    .rec-badge.on { display: inline-block; }
+    @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.6; } }
+
+    .island {
+      position: absolute;
+      left: 50%;
+      top: 10px;
+      transform: translateX(-50%);
+      background: #020617;
+      color: #fff;
+      border-radius: 22px;
+      min-width: 112px;
+      height: 31px;
+      padding: 0 11px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      cursor: pointer;
+      transition: all 0.28s cubic-bezier(0.22, 1, 0.36, 1);
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+      z-index: 40;
+      overflow: hidden;
+    }
+    .island.compact-active { min-width: 148px; border: 1px solid rgba(56, 189, 248, 0.35); }
+    .island.expanded {
+      width: calc(100% - 22px);
+      height: auto;
+      border-radius: 26px;
+      padding: 14px 16px;
+      flex-direction: column;
+      align-items: stretch;
+      border: 1px solid rgba(56, 189, 248, 0.45);
+    }
+    .island.approval {
+      width: calc(100% - 22px);
+      height: auto;
+      border-radius: 26px;
+      padding: 14px 16px;
+      flex-direction: column;
+      align-items: stretch;
+      background: linear-gradient(180deg, #1b1506, #090d16);
+      border: 1px solid rgba(245, 158, 11, 0.65);
+    }
+    .island-mini { display: flex; align-items: center; justify-content: space-between; width: 100%; font-size: 11px; }
+    .island-mini img { width: 17px; height: 17px; border-radius: 5px; }
+    .island-dot { width: 7px; height: 7px; border-radius: 50%; background: #38bdf8; }
+    .island-dot.amber { background: #f59e0b; box-shadow: 0 0 8px #f59e0b; }
+
+    .island-exp-head { display: flex; align-items: center; gap: 10px; }
+    .island-exp-head img { width: 32px; height: 32px; border-radius: 9px; }
+    .island-exp-title { font-size: 13px; font-weight: 700; color: #fff; }
+    .island-exp-sub { font-size: 11.5px; color: #94a3b8; }
+    .island-actions { display: flex; gap: 8px; margin-top: 10px; }
+    .island-btn {
+      flex: 1;
+      border: none;
+      border-radius: 12px;
+      padding: 8px 10px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .island-btn.primary { background: #10b981; color: #052e16; }
+    .island-btn.amber { background: #f59e0b; color: #1c1002; }
+    .island-btn.ghost { background: rgba(255,255,255,0.12); color: #f8fafc; }
+    .island-btn.danger { background: rgba(239, 68, 68, 0.22); color: #fca5a5; }
+
+    /* App Header inside Phone */
+    .app-header {
+      padding: 8px 14px 10px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+    .status-pills { display: flex; gap: 6px; flex-wrap: nowrap; overflow: hidden; }
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      font-size: 11px;
+      font-weight: 600;
+      padding: 5px 9px;
+      border-radius: 999px;
+      background: var(--p-pill-bg);
+      border: 1px solid var(--p-border);
+      color: var(--p-text);
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .dot { width: 7px; height: 7px; border-radius: 50%; background: #94a3b8; }
+    .dot.live { background: #10b981; box-shadow: 0 0 6px #10b981; }
+    .dot.blue { background: #38bdf8; }
+    .dot.amber { background: #f59e0b; }
+    .gear-btn {
+      width: 30px; height: 30px;
+      border-radius: 50%;
+      border: 1px solid var(--p-border);
+      background: var(--p-pill-bg);
+      color: var(--p-text);
+      display: flex; align-items: center; justify-content: center;
+      cursor: pointer;
+      font-size: 14px;
+      flex-shrink: 0;
+    }
+
+    /* Scrollable Phone Body */
+    .phone-body {
+      flex: 1;
+      overflow-y: auto;
+      padding: 4px 14px 14px;
+      -webkit-overflow-scrolling: touch;
+    }
+    .phone-body::-webkit-scrollbar { width: 0; }
+    .tab-page { display: none; }
+    .tab-page.active { display: block; }
+
+    /* Dive Tab */
+    .hero-card {
+      background: linear-gradient(145deg, rgba(11, 44, 107, 0.94), rgba(24, 96, 199, 0.88) 65%, rgba(45, 212, 191, 0.78));
+      border-radius: 22px;
+      padding: 16px;
+      color: #fff;
+      margin-bottom: 12px;
+      box-shadow: 0 12px 26px rgba(24, 96, 199, 0.25);
+    }
+    .hero-top { display: flex; align-items: center; gap: 11px; margin-bottom: 10px; }
+    .hero-top img { width: 42px; height: 42px; border-radius: 12px; box-shadow: 0 4px 12px rgba(0,0,0,0.25); }
+    .hero-top h2 { margin: 0; font-size: 16px; color: #fff; }
+    .hero-top p { margin: 2px 0 0; font-size: 11.5px; color: rgba(255,255,255,0.85); }
+    .share-cta {
+      width: 100%;
+      border: none;
+      border-radius: 13px;
+      padding: 10px 12px;
+      font-size: 13px;
+      font-weight: 700;
+      background: rgba(255, 255, 255, 0.95);
+      color: #0b2c6b;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+    }
+    .share-cta.active { background: rgba(15, 23, 42, 0.35); color: #fff; border: 1px solid rgba(255,255,255,0.35); }
+
+    .section-label { font-size: 11.5px; font-weight: 700; color: var(--p-muted); margin: 12px 2px 7px; letter-spacing: 0.02em; }
+    .quick-list { display: grid; gap: 8px; margin-bottom: 12px; }
+    .quick-item {
+      background: var(--p-surface);
+      border: 1px solid var(--p-border);
+      border-radius: 15px;
+      padding: 10px 12px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      cursor: pointer;
+      transition: transform 0.14s ease;
+    }
+    .quick-item:active { transform: scale(0.98); }
+    .quick-title { font-size: 12.8px; font-weight: 600; color: var(--p-text); }
+    .quick-sub { font-size: 11px; color: var(--p-muted); margin-top: 2px; }
+    .mini-tag {
+      font-size: 10px;
+      font-weight: 600;
+      padding: 3px 7px;
+      border-radius: 999px;
+      white-space: nowrap;
+      background: var(--p-surface-2);
+      color: #1860c7;
+    }
+    .theme-dark .mini-tag { color: #7dd3fc; }
+    .mini-tag.hw { background: rgba(16, 185, 129, 0.14); color: #059669; }
+    .theme-dark .mini-tag.hw { color: #6ee7b7; }
+
+    /* Chat & Plan Card */
+    .chat-msg { margin-bottom: 9px; font-size: 12.5px; }
+    .chat-user {
+      background: var(--p-bubble-user);
+      color: #fff;
+      padding: 9px 12px;
+      border-radius: 16px 16px 4px 16px;
+      margin-left: 34px;
+    }
+    .plan-card {
+      background: var(--p-bubble-ai);
+      border: 1px solid var(--p-border);
+      border-radius: 16px;
+      padding: 11px 12px;
+      margin-bottom: 10px;
+    }
+    .plan-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px; }
+    .plan-head strong { font-size: 12.5px; }
+    .plan-step {
+      display: flex;
+      align-items: flex-start;
+      gap: 8px;
+      padding: 5px 0;
+      font-size: 12px;
+      border-top: 1px dashed var(--p-border);
+    }
+    .plan-step:first-of-type { border-top: none; }
+    .step-ico {
+      width: 17px; height: 17px; border-radius: 50%;
+      display: inline-flex; align-items: center; justify-content: center;
+      font-size: 10px; font-weight: 700; flex-shrink: 0; margin-top: 1px;
+    }
+    .step-ico.done { background: rgba(16, 185, 129, 0.18); color: #10b981; }
+    .step-ico.run { background: rgba(56, 189, 248, 0.2); color: #0284c7; }
+    .step-ico.wait { background: rgba(245, 158, 11, 0.2); color: #d97706; }
+
+    /* Composer */
+    .composer-wrap {
+      padding: 8px 12px 6px;
+      background: var(--p-tab-bg);
+      border-top: 1px solid var(--p-border);
+      flex-shrink: 0;
+    }
+    .composer {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      background: var(--p-surface);
+      border: 1px solid var(--p-border);
+      border-radius: 999px;
+      padding: 5px 6px 5px 13px;
+    }
+    .composer input {
+      flex: 1;
+      border: none;
+      background: transparent;
+      color: var(--p-text);
+      font-size: 12.5px;
+      outline: none;
+      min-width: 0;
+    }
+    .mic-btn {
+      width: 32px; height: 32px;
+      border-radius: 50%;
+      border: none;
+      background: linear-gradient(135deg, #1860c7, #06b6d4);
+      color: #fff;
+      font-size: 14px;
+      cursor: pointer;
+      display: flex; align-items: center; justify-content: center;
+      flex-shrink: 0;
+    }
+    .mic-btn.listening {
+      background: #ef4444;
+      animation: pulse 1s infinite;
+    }
+
+    /* Bottom Tab Bar */
+    .tab-bar {
+      height: 58px;
+      background: var(--p-tab-bg);
+      border-top: 1px solid var(--p-border);
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      align-items: center;
+      padding: 4px 10px 10px;
+      flex-shrink: 0;
+    }
+    .tab-btn {
+      appearance: none;
+      border: none;
+      background: transparent;
+      color: var(--p-muted);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 2px;
+      font-size: 10.5px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .tab-btn .ico { font-size: 17px; line-height: 1; }
+    .tab-btn.active { color: #1860c7; }
+    .theme-dark .tab-btn.active { color: #38bdf8; }
+
+    /* Skills Tab */
+    .filter-row { display: flex; gap: 6px; margin-bottom: 10px; }
+    .chip {
+      border: 1px solid var(--p-border);
+      background: var(--p-surface);
+      color: var(--p-muted);
+      font-size: 11px;
+      font-weight: 600;
+      padding: 5px 10px;
+      border-radius: 999px;
+      cursor: pointer;
+    }
+    .chip.active { background: #1860c7; color: #fff; border-color: #1860c7; }
+    .skill-card {
+      background: var(--p-surface);
+      border: 1px solid var(--p-border);
+      border-radius: 15px;
+      padding: 11px 12px;
+      margin-bottom: 8px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+    }
+    .run-sm {
+      border: none;
+      border-radius: 10px;
+      background: var(--p-surface-2);
+      color: #1860c7;
+      font-size: 11px;
+      font-weight: 700;
+      padding: 6px 10px;
+      cursor: pointer;
+    }
+    .theme-dark .run-sm { color: #7dd3fc; }
+
+    /* Hardware Tab */
+    .hw-hero {
+      background: var(--p-surface);
+      border: 1px solid var(--p-border);
+      border-radius: 18px;
+      padding: 14px;
+      margin-bottom: 10px;
+    }
+    .hw-badge-row { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 8px; }
+    .hw-stat {
+      font-size: 10.5px;
+      padding: 3px 8px;
+      border-radius: 8px;
+      background: var(--p-surface-2);
+      color: var(--p-text);
+    }
+    .bullseye-box {
+      background: var(--p-surface);
+      border: 1px solid var(--p-border);
+      border-radius: 16px;
+      padding: 12px;
+      text-align: center;
+      margin-bottom: 10px;
+    }
+    .target-arena {
+      height: 112px;
+      border-radius: 12px;
+      background: radial-gradient(circle at center, rgba(56, 189, 248, 0.14), transparent 70%), var(--p-bg);
+      border: 1px dashed var(--p-border);
+      position: relative;
+      margin: 8px 0 10px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      overflow: hidden;
+    }
+    .bullseye {
+      width: 44px; height: 44px;
+      border-radius: 50%;
+      border: 3px solid #1860c7;
+      display: flex; align-items: center; justify-content: center;
+      position: relative;
+      transition: all 0.25s ease;
+    }
+    .bullseye::after {
+      content: "";
+      width: 14px; height: 14px;
+      border-radius: 50%;
+      background: #38bdf8;
+      transition: all 0.25s ease;
+    }
+    .bullseye.hit { border-color: #10b981; transform: scale(1.12); box-shadow: 0 0 20px rgba(16, 185, 129, 0.45); }
+    .bullseye.hit::after { background: #10b981; }
+    .ripple {
+      position: absolute;
+      width: 24px; height: 24px;
+      border-radius: 50%;
+      border: 2px solid #38bdf8;
+      opacity: 0;
+      pointer-events: none;
+    }
+    .ripple.go { animation: rip 0.7s ease-out; }
+    @keyframes rip { 0% { transform: scale(0.4); opacity: 1; } 100% { transform: scale(3.2); opacity: 0; } }
+
+    .toggle-row {
+      background: var(--p-surface);
+      border: 1px solid var(--p-border);
+      border-radius: 15px;
+      padding: 11px 12px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      margin-bottom: 8px;
+    }
+    .switch {
+      width: 42px; height: 24px; border-radius: 999px;
+      background: #94a3b8; position: relative; cursor: pointer; flex-shrink: 0; transition: background 0.2s;
+    }
+    .switch.on { background: #10b981; }
+    .switch::after {
+      content: ""; position: absolute; top: 2px; left: 2px;
+      width: 20px; height: 20px; border-radius: 50%; background: #fff; transition: transform 0.2s;
+    }
+    .switch.on::after { transform: translateX(18px); }
+
+    /* Sheets inside Phone (Privacy & Settings) */
+    .sheet-backdrop {
+      position: absolute;
+      inset: 0;
+      background: rgba(2, 6, 23, 0.56);
+      display: none;
+      align-items: flex-end;
+      z-index: 50;
+      backdrop-filter: blur(3px);
+    }
+    .sheet-backdrop.open { display: flex; }
+    .sheet {
+      width: 100%;
+      max-height: 86%;
+      overflow-y: auto;
+      background: var(--p-surface);
+      color: var(--p-text);
+      border-radius: 26px 26px 0 0;
+      padding: 14px 16px 22px;
+      box-shadow: 0 -10px 30px rgba(0,0,0,0.35);
+    }
+    .sheet-grab { width: 38px; height: 4px; border-radius: 99px; background: var(--p-border); margin: 0 auto 12px; }
+    .sheet h3 { margin: 0 0 8px; font-size: 15.5px; }
+    .consent-list { margin: 10px 0 12px; padding-left: 16px; font-size: 12px; color: var(--p-muted); }
+    .consent-list li { margin-bottom: 6px; }
+    .consent-check {
+      display: flex; align-items: flex-start; gap: 8px;
+      font-size: 11.8px; padding: 9px 10px; border-radius: 12px;
+      background: var(--p-surface-2); margin-bottom: 12px; cursor: pointer;
+    }
+    .primary-full {
+      width: 100%; border: none; border-radius: 13px; padding: 11px;
+      font-size: 13px; font-weight: 700; color: #fff;
+      background: linear-gradient(135deg, #1860c7, #0284c7);
+      cursor: pointer;
+    }
+    .primary-full:disabled { opacity: 0.4; cursor: not-allowed; }
+    .setting-row {
+      display: flex; justify-content: space-between; align-items: center;
+      padding: 10px 0; border-bottom: 1px solid var(--p-border); font-size: 12.5px;
+    }
+    .setting-row:last-child { border-bottom: none; }
+
+    /* Right Column: Feature & Spec Cards */
+    .spec-col { display: grid; gap: 16px; }
+    .spec-card {
+      background: var(--panel-bg);
+      border: 1px solid var(--panel-border);
+      border-radius: 18px;
+      padding: 20px 22px;
+    }
+    .spec-card h2 {
+      margin: 0 0 12px;
+      font-size: 17px;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .spec-card p { margin: 0 0 10px; font-size: 13.8px; color: #cbd5e1; }
+    .spec-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+      gap: 10px;
+      margin-top: 8px;
+    }
+    .mini-card {
+      background: rgba(8, 13, 26, 0.55);
+      border: 1px solid var(--panel-border);
+      border-radius: 12px;
+      padding: 12px 13px;
+    }
+    .mini-card h4 { margin: 0 0 5px; font-size: 13.5px; color: #fff; }
+    .mini-card p { margin: 0; font-size: 12.5px; color: var(--text-muted); line-height: 1.55; }
+
+    .spec-table { width: 100%; border-collapse: collapse; font-size: 12.8px; margin-top: 6px; }
+    .spec-table th, .spec-table td {
+      border: 1px solid var(--panel-border);
+      padding: 8px 10px;
+      text-align: left;
+      vertical-align: top;
+    }
+    .spec-table th { background: rgba(24, 96, 199, 0.16); color: #f8fafc; }
+    .spec-table td { color: #cbd5e1; }
+    code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 12px;
+      background: rgba(8, 13, 26, 0.8);
+      padding: 2px 6px;
+      border-radius: 6px;
+      color: #7dd3fc;
+    }
+    .toast {
+      position: absolute;
+      bottom: 70px;
+      left: 50%;
+      transform: translateX(-50%) translateY(10px);
+      background: rgba(15, 23, 42, 0.92);
+      color: #fff;
+      font-size: 11.5px;
+      padding: 7px 12px;
+      border-radius: 999px;
+      opacity: 0;
+      pointer-events: none;
+      transition: all 0.22s ease;
+      z-index: 60;
+      white-space: nowrap;
+      border: 1px solid rgba(56, 189, 248, 0.35);
+    }
+    .toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+  </style>
+</head>
+<body>
+<div class="wrap">
+
+  <div class="topbar">
+    <div class="brand-row">
+      <div class="brand-left">
+        <img src="icon-128.png" alt="OhMyDive Icon" />
+        <div>
+          <h1>OhMyDive Mobile (iOS) — 可交互 UI 原型与功能设计</h1>
+          <p>项目目录：<code>OhMyDive/apps/ios</code> · 云端：<code>ohmydive.dot.cc</code> · App Store 合规双模架构</p>
+        </div>
+      </div>
+    </div>
+
+    <div class="controls">
+      <div class="ctrl-group" id="modeGroup">
+        <button class="ctrl-btn active" data-mode="copilot">👁️ 副驾模式（无硬件）</button>
+        <button class="ctrl-btn" data-mode="hardware">🦾 ESP32 伴侣模式</button>
+        <button class="ctrl-btn" data-mode="demo">🧪 Demo 审核演示</button>
+      </div>
+      <div class="ctrl-group" id="themeGroup">
+        <button class="ctrl-btn active" data-theme="light">☀️ 浅色</button>
+        <button class="ctrl-btn" data-theme="dark">🌙 深海暗色</button>
+      </div>
+      <button class="action-btn" id="btnTriggerConsent">预览：隐私同意弹窗</button>
+      <button class="action-btn amber" id="btnTriggerApproval">预览：灵动岛高危支付审批</button>
+      <button class="action-btn green" id="btnRunFlow">▶ 模拟执行一步任务</button>
+    </div>
+  </div>
+
+  <div class="workspace">
+    <!-- Left: Interactive iPhone Prototype -->
+    <div class="phone-col">
+      <div class="phone-frame">
+        <div class="phone-screen theme-light" id="phoneScreen">
+
+          <!-- iOS Status Bar + Dynamic Island -->
+          <div class="ios-status">
+            <div class="ios-time">
+              <span>15:52</span>
+              <span class="rec-badge" id="recBadge">看屏中</span>
+            </div>
+            <div class="island" id="dynamicIsland" title="点击展开/切换灵动岛状态">
+              <div class="island-mini" id="islandMini">
+                <img src="icon-128.png" alt="" />
+                <span id="islandMiniText">待命</span>
+                <span class="island-dot" id="islandDot"></span>
+              </div>
+            </div>
+            <span>5G 92%</span>
+          </div>
+
+          <!-- Top App Status Bar -->
+          <div class="app-header">
+            <div class="status-pills">
+              <div class="pill" id="pillScreen"><span class="dot" id="dotScreen"></span><span id="txtScreen">未开启看屏</span></div>
+              <div class="pill" id="pillMode"><span class="dot blue" id="dotMode"></span><span id="txtMode">副驾模式</span></div>
+            </div>
+            <button class="gear-btn" id="btnSettings" title="设置">⚙</button>
+          </div>
+
+          <!-- Phone Main Content -->
+          <div class="phone-body">
+
+            <!-- TAB 1: DIVE (Home / Chat) -->
+            <div class="tab-page active" id="tab-dive">
+              <div class="hero-card">
+                <div class="hero-top">
+                  <img src="icon-128.png" alt="OhMyDive" />
+                  <div>
+                    <h2>OhMyDive 看屏助手</h2>
+                    <p id="heroSub">无需硬件 · 实时看懂你的屏幕并语音指引</p>
+                  </div>
+                </div>
+                <button class="share-cta" id="btnToggleShare">● 开启屏幕共享（ReplayKit）</button>
+              </div>
+
+              <div class="section-label">快捷开始</div>
+              <div class="quick-list" id="quickList">
+                <div class="quick-item" data-prompt="帮我总结当前屏幕里的重点内容">
+                  <div>
+                    <div class="quick-title">总结当前屏幕内容</div>
+                    <div class="quick-sub">提取关键信息、表格或待办事项</div>
+                  </div>
+                  <span class="mini-tag">副驾可用</span>
+                </div>
+                <div class="quick-item" data-prompt="在备忘录新建“购物清单”写入牛奶、鸡蛋、咖啡">
+                  <div>
+                    <div class="quick-title">新建备忘录并写入清单</div>
+                    <div class="quick-sub" id="quickSub2">副驾分步指引 · 连硬件可自动代写</div>
+                  </div>
+                  <span class="mini-tag hw" id="quickTag2">可自动执行</span>
+                </div>
+                <div class="quick-item" data-prompt="帮我点一杯少冰美式，到付款前停下等我确认">
+                  <div>
+                    <div class="quick-title">外卖下单（付款前必停）</div>
+                    <div class="quick-sub">涉及支付/密码自动冻结并弹窗确认</div>
+                  </div>
+                  <span class="mini-tag hw">高危护栏</span>
+                </div>
+              </div>
+
+              <div class="section-label">当前任务流</div>
+              <div id="chatArea">
+                <div class="chat-msg chat-user" id="demoUserMsg">帮我在备忘录新建“购物清单”，写牛奶、鸡蛋、咖啡</div>
+                <div class="plan-card" id="demoPlanCard">
+                  <div class="plan-head">
+                    <strong id="planTitle">任务计划 · 副驾分步指引</strong>
+                    <span class="mini-tag" id="planStatus">2 / 3 步</span>
+                  </div>
+                  <div class="plan-step">
+                    <span class="step-ico done">✓</span>
+                    <div><b>打开备忘录</b><div class="quick-sub" id="step1Sub">副驾提示：点击主屏「备忘录」图标</div></div>
+                  </div>
+                  <div class="plan-step">
+                    <span class="step-ico done">✓</span>
+                    <div><b>新建空白笔记</b><div class="quick-sub" id="step2Sub">已识别右下角新建按钮坐标 (0.89, 0.91)</div></div>
+                  </div>
+                  <div class="plan-step">
+                    <span class="step-ico run" id="step3Ico">●</span>
+                    <div><b id="step3Title">写入“牛奶、鸡蛋、咖啡”</b><div class="quick-sub" id="step3Sub">等待开启看屏或点上方「模拟执行」体验</div></div>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- TAB 2: SKILLS -->
+            <div class="tab-page" id="tab-skills">
+              <div class="section-label" style="margin-top:2px;">高频技能模板</div>
+              <div class="filter-row" id="skillFilters">
+                <button class="chip active" data-filter="all">全部</button>
+                <button class="chip" data-filter="copilot">纯副驾可用</button>
+                <button class="chip" data-filter="hardware">需伴侣硬件</button>
+              </div>
+
+              <div id="skillList">
+                <div class="skill-card" data-kind="copilot">
+                  <div>
+                    <div class="quick-title">📝 长文与网页速读</div>
+                    <div class="quick-sub">看屏自动提炼 3 条结论 + 风险点</div>
+                  </div>
+                  <button class="run-sm" data-run="总结当前页面核心结论">运行</button>
+                </div>
+                <div class="skill-card" data-kind="copilot">
+                  <div>
+                    <div class="quick-title">🌐 外语界面实时讲解</div>
+                    <div class="quick-sub">看懂英文/日文 App 设置项并指出该点哪</div>
+                  </div>
+                  <button class="run-sm" data-run="翻译并讲解当前界面每个选项的作用">运行</button>
+                </div>
+                <div class="skill-card" data-kind="copilot">
+                  <div>
+                    <div class="quick-title">📅 截图/日程一键入历</div>
+                    <div class="quick-sub">通过合法系统快捷指令写入日历</div>
+                  </div>
+                  <button class="run-sm" data-run="识别屏幕里的会议时间并创建日历提醒">运行</button>
+                </div>
+                <div class="skill-card" data-kind="hardware">
+                  <div>
+                    <div class="quick-title">☕ 常喝咖啡快捷下单</div>
+                    <div class="quick-sub">ESP32 自动点选常购饮品，付款前暂停</div>
+                  </div>
+                  <button class="run-sm" data-run="帮我点一杯少冰美式，到付款页停下等我确认">运行</button>
+                </div>
+                <div class="skill-card" data-kind="hardware">
+                  <div>
+                    <div class="quick-title">🧹 批量整理/填表助手</div>
+                    <div class="quick-sub">跨 App 读取信息并经 HID Unicode 自动填入</div>
+                  </div>
+                  <button class="run-sm" data-run="把屏幕上的收货信息填入当前表单">运行</button>
+                </div>
+              </div>
+            </div>
+
+            <!-- TAB 3: HARDWARE -->
+            <div class="tab-page" id="tab-hardware">
+              <div class="hw-hero">
+                <div style="display:flex;justify-content:space-between;align-items:center;">
+                  <div>
+                    <div style="font-size:14.5px;font-weight:700;" id="hwTitle">ESP32-S3 伴侣硬件 · 未连接</div>
+                    <div class="quick-sub" id="hwSub">插上 USB-C 豆子或蓝牙配对即可升级自动点击</div>
+                  </div>
+                  <span class="mini-tag hw" id="hwPill">免 MFi</span>
+                </div>
+                <div class="hw-badge-row">
+                  <span class="hw-stat" id="hwChan">通道：待配对</span>
+                  <span class="hw-stat">触控：0x0D 绝对坐标</span>
+                  <span class="hw-stat">输入：Unicode / 键盘</span>
+                </div>
+              </div>
+
+              <div class="toggle-row">
+                <div>
+                  <div class="quick-title">🧪 硬件演示模拟器（Demo Mode）</div>
+                  <div class="quick-sub">无实体 ESP32 时可体验全自动闭环 &amp; 供审核测试</div>
+                </div>
+                <div class="switch" id="demoSwitch"></div>
+              </div>
+
+              <div class="section-label">3 步快速配置（仅首次）</div>
+              <div class="plan-card" style="margin-bottom:10px;">
+                <div class="plan-step">
+                  <span class="step-ico done">1</span>
+                  <div><b>蓝牙配对「OhMyDive Click」</b><div class="quick-sub">标准 BLE HID 外设，系统蓝牙配对一次自动回连</div></div>
+                </div>
+                <div class="plan-step">
+                  <span class="step-ico done">2</span>
+                  <div><b>开启「辅助功能 → 缩放（1×）」</b><div class="quick-sub">保持 1× 不放大即可激活无光标绝对坐标触控</div></div>
+                </div>
+                <div class="plan-step">
+                  <span class="step-ico run">3</span>
+                  <div><b>点击下方靶心完成坐标校准</b><div class="quick-sub">自动适配竖屏/横屏分辨率映射</div></div>
+                </div>
+              </div>
+
+              <div class="bullseye-box">
+                <div style="font-size:12.5px;font-weight:700;">坐标校准测试台</div>
+                <div class="target-arena" id="targetArena">
+                  <div class="bullseye" id="bullseye"></div>
+                  <div class="ripple" id="ripple"></div>
+                </div>
+                <button class="primary-full" id="btnTestTap" style="padding:9px;font-size:12px;">发送测试点击 (0.50, 0.50)</button>
+              </div>
+            </div>
+
+          </div>
+
+          <!-- Bottom Composer (Only on Dive Tab) -->
+          <div class="composer-wrap" id="composerWrap">
+            <div class="composer">
+              <input type="text" id="chatInput" placeholder="告诉 OhMyDive 你想做什么…" />
+              <button class="mic-btn" id="micBtn" title="按住或点击开启语音对话">🎙</button>
+            </div>
+          </div>
+
+          <!-- Bottom 3-Tab Bar -->
+          <div class="tab-bar">
+            <button class="tab-btn active" data-tab="dive"><span class="ico">✦</span><span>对话</span></button>
+            <button class="tab-btn" data-tab="skills"><span class="ico">⚡</span><span>技能</span></button>
+            <button class="tab-btn" data-tab="hardware"><span class="ico">◈</span><span>设备</span></button>
+          </div>
+
+          <!-- Toast -->
+          <div class="toast" id="phoneToast"></div>
+
+          <!-- Privacy Consent Sheet (Guideline 5.1.2) -->
+          <div class="sheet-backdrop" id="consentSheet">
+            <div class="sheet">
+              <div class="sheet-grab"></div>
+              <h3>开启屏幕共享前的隐私说明</h3>
+              <p style="font-size:12px;color:var(--p-muted);margin:0;">为了让你清楚知道屏幕画面会去哪，请确认以下 4 点：</p>
+              <ul class="consent-list">
+                <li><b>仅在你手动开启时采集</b>：系统顶部会持续显示红色录屏状态条，App 无法偷偷录屏。</li>
+                <li><b>实时理解、不留存录像</b>：压缩画面帧仅加密发往 <code>ohmydive.dot.cc</code> 实时分析，任务结束即丢弃。</li>
+                <li><b>敏感步骤必停</b>：识别到支付、删除或密码输入时自动冻结，由你亲自确认或接管。</li>
+                <li><b>随时一秒急停</b>：点顶部红条、灵动岛停止键或拔下硬件即可立刻断开。</li>
+              </ul>
+              <label class="consent-check">
+                <input type="checkbox" id="consentChk" />
+                <span>我已了解并同意将共享期间的屏幕画面加密发送至 AI 服务进行实时理解</span>
+              </label>
+              <div style="display:flex;gap:8px;">
+                <button class="island-btn ghost" id="btnCancelConsent" style="color:var(--p-text);background:var(--p-surface-2);">取消</button>
+                <button class="primary-full" id="btnConfirmConsent" disabled style="flex:2;">继续开启系统屏幕共享</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Settings Sheet -->
+          <div class="sheet-backdrop" id="settingsSheet">
+            <div class="sheet">
+              <div class="sheet-grab"></div>
+              <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+                <h3 style="margin:0;">设置与安全护栏</h3>
+                <button class="run-sm" id="btnCloseSettings">完成</button>
+              </div>
+              <div class="setting-row"><span>云端服务地址</span><code>ohmydive.dot.cc</code></div>
+              <div class="setting-row"><span>高危操作拦截（支付/删除/密码）</span><span style="color:#10b981;font-weight:700;">强制确认</span></div>
+              <div class="setting-row"><span>中文输入策略</span><span style="color:var(--p-muted);">HID Unicode 优先</span></div>
+              <div class="setting-row"><span>录屏扩展内存保护</span><span style="color:var(--p-muted);">帧差触发 · &lt;25MB</span></div>
+              <div class="setting-row"><span>系统权限自检</span><span style="color:#10b981;font-weight:600;">麦克风 ✓ · 蓝牙 ✓</span></div>
+            </div>
+          </div>
+
+        </div>
+      </div>
+    </div>
+
+    <!-- Right: Design Architecture & Review Checklist -->
+    <div class="spec-col">
+      <div class="spec-card">
+        <h2>🧭 交互与信息架构亮点（3 Tab 极简设计）</h2>
+        <p>整个 iOS App 克制在 <b>3 个主 Tab + 1 个灵动岛伴随态</b>，既延续 macOS 端 OhMyDive 的深海玻璃光标视觉与单一语音入口，又针对手机端“退到后台后还要监控进度”的场景做了深度优化：</p>
+        <div class="spec-grid">
+          <div class="mini-card">
+            <h4>✦ 对话（Dive）</h4>
+            <p>顶部双状态胶囊一眼看清“看屏内存占用 + 副驾/硬件模式”；对话流内置可勾选计划卡片；底部保留文字 + 单一语音按钮，不堆冗余功能。</p>
+          </div>
+          <div class="mini-card">
+            <h4>⚡ 技能（Skills）</h4>
+            <p>把高频任务沉淀为卡片，清晰标注「纯副驾可用」和「需伴侣硬件」，支持挂到 iOS 快捷指令、锁屏组件或 Action Button 一键触发。</p>
+          </div>
+          <div class="mini-card">
+            <h4>◈ 设备（Hardware）</h4>
+            <p>为后续 ESP32-S3 预留完整接入位：3 步配对引导、互动靶心校准器（实时校验 0x0D 绝对坐标），以及一键开启的 <b>Demo 模拟器</b>。</p>
+          </div>
+          <div class="mini-card">
+            <h4>🏝️ 灵动岛 + 高危审批</h4>
+            <p>切去其他 App 后，灵动岛实时显示当前步骤与停止键；碰到付款/删除/密码框自动冻结硬件指令并弹审批卡（点顶部黄色按钮即可体验）。</p>
+          </div>
+        </div>
+      </div>
+
+      <div class="spec-card">
+        <h2>🛡️ 硬件未到位时的“先软后硬”解耦架构</h2>
+        <p>App 业务层完全不直接写死蓝牙细节，而是通过纯 Swift 包 <code>Packages/OhMyDiveCore</code> 暴露统一接口 <code>HardwareActuator</code>：</p>
+        <table class="spec-table">
+          <thead>
+            <tr>
+              <th>模块目录</th>
+              <th>职责</th>
+              <th>当前无硬件时如何迭代</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>Packages/OhMyDiveCore</code></td>
+              <td>任务状态机、安全拦截器、帧差计算、<code>HardwareActuator</code> 协议</td>
+              <td>内置 <code>MockActuator</code>，直接在 macOS 跑全量 <code>swift test</code></td>
+            </tr>
+            <tr>
+              <td><code>BroadcastExtension</code></td>
+              <td>ReplayKit 录屏采集、540p 降采样、帧差推流到 <code>ohmydive.dot.cc</code></td>
+              <td>直接可在真机验证看屏链路与 &lt;25MB 内存红线</td>
+            </tr>
+            <tr>
+              <td><code>App</code> + <code>WidgetExtension</code></td>
+              <td>SwiftUI 3 Tab 界面、隐私同意弹窗、灵动岛与审批卡片</td>
+              <td>直接联调“AI 看屏副驾 + Demo 演示模式”，审核功能 100% 闭环</td>
+            </tr>
+            <tr>
+              <td>后续 ESP32-S3 接入</td>
+              <td>仅需新增 <code>CloudMQTTActuator</code> / <code>BLEGATTActuator</code></td>
+              <td><b>0 行 UI 改动</b>，插入即从 Demo 模式切为真实硬件点击</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="spec-card">
+        <h2>✅ App Store 过审关键设计自检</h2>
+        <div class="spec-grid">
+          <div class="mini-card">
+            <h4>1. 无硬件独立价值（2.1 / 4.2）</h4>
+            <p>没买 ESP32 也能用完整的 AI 看屏副驾 + 快捷指令技能，外加 Demo 模式，审核员不会卡在“找不到蓝牙设备”。</p>
+          </div>
+          <div class="mini-card">
+            <h4>2. 独立 AI 隐私同意页（5.1.2）</h4>
+            <p>拉起 ReplayKit 前必须显式勾选同意屏幕数据发送至 <code>ohmydive.dot.cc</code>，且绝不遮挡系统红色录屏条。</p>
+          </div>
+          <div class="mini-card">
+            <h4>3. 免 MFi 标准协议（2.5.1）</h4>
+            <p>全量公开 iOS API；硬件仅用标准 BLE GATT + BLE HID（<code>0x0D</code>/<code>0x10</code>/<code>0x0C</code>），无任何私有框架或越权保活。</p>
+          </div>
+          <div class="mini-card">
+            <h4>4. 透明可控的安全叙事</h4>
+            <p>高危操作必停 + 物理急停拨片/拔插断电，主打“无障碍辅助与免提看屏伴侣”，不做暗度陈仓开关。</p>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+  (function () {
+    const phone = document.getElementById('phoneScreen');
+    const recBadge = document.getElementById('recBadge');
+    const dotScreen = document.getElementById('dotScreen');
+    const txtScreen = document.getElementById('txtScreen');
+    const dotMode = document.getElementById('dotMode');
+    const txtMode = document.getElementById('txtMode');
+    const heroSub = document.getElementById('heroSub');
+    const btnToggleShare = document.getElementById('btnToggleShare');
+    const island = document.getElementById('dynamicIsland');
+    const consentSheet = document.getElementById('consentSheet');
+    const consentChk = document.getElementById('consentChk');
+    const btnConfirmConsent = document.getElementById('btnConfirmConsent');
+    const settingsSheet = document.getElementById('settingsSheet');
+    const toast = document.getElementById('phoneToast');
+    const demoSwitch = document.getElementById('demoSwitch');
+    const hwTitle = document.getElementById('hwTitle');
+    const hwSub = document.getElementById('hwSub');
+    const hwChan = document.getElementById('hwChan');
+    const planTitle = document.getElementById('planTitle');
+    const planStatus = document.getElementById('planStatus');
+    const step1Sub = document.getElementById('step1Sub');
+    const step3Ico = document.getElementById('step3Ico');
+    const step3Sub = document.getElementById('step3Sub');
+
+    let state = {
+      mode: 'copilot',
+      sharing: false,
+      consented: false,
+      islandState: 'idle', // idle | running | approval
+      listening: false
+    };
+
+    function showToast(msg) {
+      toast.textContent = msg;
+      toast.classList.add('show');
+      clearTimeout(toast._t);
+      toast._t = setTimeout(() => toast.classList.remove('show'), 2200);
+    }
+
+    function renderIsland() {
+      island.className = 'island';
+      if (state.islandState === 'idle') {
+        if (state.sharing) {
+          island.classList.add('compact-active');
+          island.innerHTML = '<div class="island-mini"><img src="icon-128.png" alt=""/><span>看屏中 · 18MB</span><span class="island-dot"></span></div>';
+        } else {
+          island.innerHTML = '<div class="island-mini"><img src="icon-128.png" alt=""/><span>OhMyDive</span><span class="island-dot" style="background:#475569"></span></div>';
+        }
+      } else if (state.islandState === 'running') {
+        island.classList.add('expanded');
+        island.innerHTML =
+          '<div class="island-exp-head">' +
+            '<img src="icon-128.png" alt=""/>' +
+            '<div><div class="island-exp-title">正在写入备忘录 · 第 3/3 步</div><div class="island-exp-sub">ESP32 HID Unicode 输入中 · 22ms</div></div>' +
+          '</div>' +
+          '<div class="island-actions">' +
+            '<button class="island-btn ghost" id="islPause">暂停</button>' +
+            '<button class="island-btn danger" id="islStop">停止任务</button>' +
+          '</div>';
+        document.getElementById('islPause').onclick = (e) => { e.stopPropagation(); state.islandState = 'idle'; renderIsland(); showToast('任务已暂停'); };
+        document.getElementById('islStop').onclick = (e) => { e.stopPropagation(); state.islandState = 'idle'; renderIsland(); showToast('已立即急停并释放控制'); };
+      } else if (state.islandState === 'approval') {
+        island.classList.add('approval');
+        island.innerHTML =
+          '<div class="island-exp-head">' +
+            '<img src="icon-128.png" alt=""/>' +
+            '<div><div class="island-exp-title" style="color:#fcd34d;">⚠️ 高危操作 · 等待你确认</div><div class="island-exp-sub">美团外卖 · 即将点击「确认支付 ¥38.00」</div></div>' +
+          '</div>' +
+          '<div class="island-actions">' +
+            '<button class="island-btn amber" id="islAllow">允许这一步</button>' +
+            '<button class="island-btn ghost" id="islTake">我来接手</button>' +
+            '<button class="island-btn danger" id="islDeny">停止</button>' +
+          '</div>';
+        document.getElementById('islAllow').onclick = (e) => { e.stopPropagation(); state.islandState = 'idle'; renderIsland(); showToast('已放行单步支付确认'); };
+        document.getElementById('islTake').onclick = (e) => { e.stopPropagation(); state.islandState = 'idle'; renderIsland(); showToast('已交还给你亲自操作'); };
+        document.getElementById('islDeny').onclick = (e) => { e.stopPropagation(); state.islandState = 'idle'; renderIsland(); showToast('已拒绝并停止任务'); };
+      }
+    }
+
+    function renderMode() {
+      document.querySelectorAll('#modeGroup .ctrl-btn').forEach(b => b.classList.toggle('active', b.dataset.mode === state.mode));
+      dotMode.className = 'dot';
+      demoSwitch.classList.toggle('on', state.mode === 'demo');
+
+      if (state.mode === 'copilot') {
+        dotMode.classList.add('blue');
+        txtMode.textContent = '副驾模式';
+        heroSub.textContent = '无需硬件 · 实时看懂屏幕并语音分步指引';
+        hwTitle.textContent = 'ESP32-S3 伴侣硬件 · 未连接';
+        hwSub.textContent = '插上 USB-C 豆子或蓝牙配对即可升级自动点击';
+        hwChan.textContent = '通道：待配对';
+        planTitle.textContent = '任务计划 · 副驾分步指引';
+        step1Sub.textContent = '副驾提示：点击主屏「备忘录」图标';
+      } else if (state.mode === 'hardware') {
+        dotMode.classList.add('live');
+        txtMode.textContent = 'ESP32 已连接';
+        heroSub.textContent = 'BLE HID 0x0D 已就绪 · 支持绝对坐标自动操作';
+        hwTitle.textContent = 'OhMyDive Click (ESP32-S3) · 已连接';
+        hwSub.textContent = 'USB-C 直连供电 · 延迟 18ms · 物理急停就绪';
+        hwChan.textContent = '通道：云端 MQTT + BLE';
+        planTitle.textContent = '任务计划 · ESP32 自动执行';
+        step1Sub.textContent = 'ESP32 发送 Cmd+Space 呼出 Spotlight 打开备忘录';
+      } else {
+        dotMode.classList.add('amber');
+        txtMode.textContent = 'Demo 演示';
+        heroSub.textContent = '内置虚拟硬件 · 完整体验看屏+点击+审批闭环';
+        hwTitle.textContent = '虚拟硬件仿真器 (MockActuator) · 运行中';
+        hwSub.textContent = '用于无硬件尝鲜与 App Store 审核完整测试';
+        hwChan.textContent = '通道：本地仿真';
+        planTitle.textContent = '任务计划 · Demo 虚拟执行';
+        step1Sub.textContent = 'MockActuator 模拟 Spotlight 打开备忘录';
+      }
+    }
+
+    function renderShare() {
+      recBadge.classList.toggle('on', state.sharing);
+      dotScreen.className = state.sharing ? 'dot live' : 'dot';
+      txtScreen.textContent = state.sharing ? '看屏中 · 18MB' : '未开启看屏';
+      btnToggleShare.classList.toggle('active', state.sharing);
+      btnToggleShare.textContent = state.sharing ? '■ 正在共享屏幕（点此停止）' : '● 开启屏幕共享（ReplayKit）';
+      renderIsland();
+    }
+
+    function switchTab(tab) {
+      document.querySelectorAll('.tab-page').forEach(p => p.classList.toggle('active', p.id === 'tab-' + tab));
+      document.querySelectorAll('.tab-btn').forEach(b => b.classList.toggle('active', b.dataset.tab === tab));
+      document.getElementById('composerWrap').style.display = tab === 'dive' ? 'block' : 'none';
+    }
+
+    // Bind top bar controls
+    document.querySelectorAll('#modeGroup .ctrl-btn').forEach(btn => {
+      btn.onclick = () => { state.mode = btn.dataset.mode; renderMode(); showToast('已切换：' + txtMode.textContent); };
+    });
+    document.querySelectorAll('#themeGroup .ctrl-btn').forEach(btn => {
+      btn.onclick = () => {
+        document.querySelectorAll('#themeGroup .ctrl-btn').forEach(b => b.classList.remove('active'));
+        btn.classList.add('active');
+        phone.className = 'phone-screen theme-' + btn.dataset.theme;
+      };
+    });
+
+    // Tab navigation
+    document.querySelectorAll('.tab-btn').forEach(btn => {
+      btn.onclick = () => switchTab(btn.dataset.tab);
+    });
+    document.getElementById('pillMode').onclick = () => switchTab('hardware');
+    document.getElementById('pillScreen').onclick = () => {
+      if (!state.sharing) consentSheet.classList.add('open');
+      else { state.sharing = false; renderShare(); showToast('已停止屏幕共享'); }
+    };
+
+    // Share button & Privacy Consent Sheet
+    btnToggleShare.onclick = () => {
+      if (state.sharing) {
+        state.sharing = false;
+        renderShare();
+        showToast('已停止屏幕共享');
+      } else if (!state.consented) {
+        consentSheet.classList.add('open');
+      } else {
+        state.sharing = true;
+        renderShare();
+        showToast('已开启 ReplayKit 看屏（内存 18MB）');
+      }
+    };
+    document.getElementById('btnTriggerConsent').onclick = () => {
+      consentChk.checked = false;
+      btnConfirmConsent.disabled = true;
+      consentSheet.classList.add('open');
+    };
+    consentChk.onchange = () => { btnConfirmConsent.disabled = !consentChk.checked; };
+    document.getElementById('btnCancelConsent').onclick = () => consentSheet.classList.remove('open');
+    btnConfirmConsent.onclick = () => {
+      state.consented = true;
+      state.sharing = true;
+      consentSheet.classList.remove('open');
+      renderShare();
+      showToast('已同意隐私条款并开启看屏');
+    };
+
+    // Settings sheet
+    document.getElementById('btnSettings').onclick = () => settingsSheet.classList.add('open');
+    document.getElementById('btnCloseSettings').onclick = () => settingsSheet.classList.remove('open');
+    settingsSheet.onclick = (e) => { if (e.target === settingsSheet) settingsSheet.classList.remove('open'); };
+
+    // Dynamic Island interactions
+    island.onclick = () => {
+      if (state.islandState === 'idle') state.islandState = 'running';
+      else if (state.islandState === 'running') state.islandState = 'approval';
+      else state.islandState = 'idle';
+      renderIsland();
+    };
+    document.getElementById('btnTriggerApproval').onclick = () => {
+      state.sharing = true;
+      state.islandState = 'approval';
+      renderShare();
+      showToast('已触发支付前高危拦截');
+    };
+
+    // Simulate flow
+    document.getElementById('btnRunFlow').onclick = () => {
+      switchTab('dive');
+      state.sharing = true;
+      state.islandState = 'running';
+      renderShare();
+      planStatus.textContent = '执行中…';
+      step3Ico.className = 'step-ico run';
+      step3Ico.textContent = '●';
+      step3Sub.textContent = state.mode === 'copilot' ? '语音指引：现在点击正文区输入清单即可' : '正在通过 HID Unicode 写入中文…';
+      setTimeout(() => {
+        step3Ico.className = 'step-ico done';
+        step3Ico.textContent = '✓';
+        planStatus.textContent = '3 / 3 完成';
+        step3Sub.textContent = '画面 Diff 校验通过 · 耗时 1.4s';
+        state.islandState = 'idle';
+        renderIsland();
+        showToast('任务已完成！');
+      }, 1500);
+    };
+
+    // Quick items & Skill run
+    document.querySelectorAll('.quick-item').forEach(el => {
+      el.onclick = () => {
+        document.getElementById('demoUserMsg').textContent = el.dataset.prompt;
+        document.getElementById('btnRunFlow').click();
+      };
+    });
+    document.querySelectorAll('.run-sm[data-run]').forEach(btn => {
+      btn.onclick = () => {
+        document.getElementById('demoUserMsg').textContent = btn.dataset.run;
+        document.getElementById('btnRunFlow').click();
+      };
+    });
+
+    // Skill filter
+    document.querySelectorAll('#skillFilters .chip').forEach(ch => {
+      ch.onclick = () => {
+        document.querySelectorAll('#skillFilters .chip').forEach(c => c.classList.remove('active'));
+        ch.classList.add('active');
+        const f = ch.dataset.filter;
+        document.querySelectorAll('#skillList .skill-card').forEach(card => {
+          card.style.display = (f === 'all' || card.dataset.kind === f) ? 'flex' : 'none';
+        });
+      };
+    });
+
+    // Demo switch
+    demoSwitch.onclick = () => {
+      state.mode = state.mode === 'demo' ? 'copilot' : 'demo';
+      renderMode();
+      showToast(state.mode === 'demo' ? '已开启虚拟硬件 Demo 模式' : '已切回副驾模式');
+    };
+
+    // Calibration Bullseye
+    document.getElementById('btnTestTap').onclick = () => {
+      const bullseye = document.getElementById('bullseye');
+      const ripple = document.getElementById('ripple');
+      bullseye.classList.remove('hit');
+      ripple.classList.remove('go');
+      void ripple.offsetWidth;
+      ripple.classList.add('go');
+      setTimeout(() => {
+        bullseye.classList.add('hit');
+        showToast('命中靶心！绝对坐标偏差 0.0px ✓');
+      }, 220);
+    };
+
+    // Mic button
+    const micBtn = document.getElementById('micBtn');
+    micBtn.onclick = () => {
+      state.listening = !state.listening;
+      micBtn.classList.toggle('listening', state.listening);
+      showToast(state.listening ? '🎙️ 语音对话已开启，请说话…' : '语音对话已暂停');
+    };
+
+    renderMode();
+    renderShare();
+  })();
+</script>
+</body>
+</html>

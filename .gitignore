@@ -222,9 +222,13 @@ __marimo__/
 # Streamlit
 .streamlit/secrets.toml
 
-# SwiftPM, private configuration, captures and generated data
+# SwiftPM, Xcode, ESP-IDF, Go, private configuration, captures and generated data
 .build/
 .swiftpm/
+.device/
+DerivedData/
+*.xcodeproj/
+*.xcworkspace/
 .DS_Store
 .env*
 *.xcuserstate

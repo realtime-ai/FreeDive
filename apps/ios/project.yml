@@ -1,0 +1,77 @@
+name: OhMyDiveMobile
+options:
+  bundleIdPrefix: cc.dot.ohmydive
+  deploymentTarget:
+    iOS: "27.0"
+  createIntermediateGroups: true
+
+packages:
+  LiveHarness:
+    path: ../../packages/LiveHarness
+  OhMyDiveCore:
+    path: Packages/OhMyDiveCore
+  OhMyDiveUI:
+    path: Packages/OhMyDiveUI
+
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "1"
+    TARGETED_DEVICE_FAMILY: "1,2"
+    OHMYDIVE_APP_GROUP: group.cc.dot.ohmydive
+
+targets:
+  OhMyDive:
+    type: application
+    platform: iOS
+    sources:
+      - path: App
+      - path: Assets/Assets.xcassets
+    info:
+      path: App/Info.plist
+      properties:
+        CFBundleDisplayName: OhMyDive
+        CFBundleDevelopmentRegion: zh-Hans
+        CFBundleLocalizations: [zh-Hans, en]
+        NSSupportsLiveActivities: true
+        NSSupportsLiveActivitiesFrequentUpdates: true
+        UIBackgroundModes: [screen-capture, audio]
+        NSScreenCaptureUsageDescription: OhMyDive 在你手动开启屏幕共享期间接收当前屏幕画面，用于实时看屏指引与辅助操作。
+        NSMicrophoneUsageDescription: OhMyDive 使用麦克风聆听你的语音指令，帮助你免提完成手机操作指引。
+        NSSpeechRecognitionUsageDescription: OhMyDive 使用语音识别将你的口述指令转为任务步骤。
+        NSBluetoothAlwaysUsageDescription: OhMyDive 通过标准蓝牙连接你的 ESP32 伴侣遥控硬件，用于无障碍与免提辅助操控。
+        ITSAppUsesNonExemptEncryption: false
+    entitlements:
+      path: App/OhMyDive.entitlements
+      properties:
+        com.apple.security.application-groups: [$(OHMYDIVE_APP_GROUP)]
+    dependencies:
+      - target: OhMyDiveWidgets
+      - package: OhMyDiveCore
+      - package: OhMyDiveUI
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: cc.dot.ohmydive.app
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+
+  OhMyDiveWidgets:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: WidgetExtension
+    info:
+      path: WidgetExtension/Info.plist
+      properties:
+        CFBundleDisplayName: OhMyDive 灵动岛
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.widgetkit-extension
+    entitlements:
+      path: WidgetExtension/OhMyDiveWidgets.entitlements
+      properties:
+        com.apple.security.application-groups: [$(OHMYDIVE_APP_GROUP)]
+    dependencies:
+      - package: OhMyDiveCore
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: cc.dot.ohmydive.widgets

@@ -1,0 +1,213 @@
+syntax = "proto3";
+
+package skymqtt.v1;
+
+option go_package = "github.com/realtime-ai/OhMyDive/server/sky-mqtt/pkg/pb/v1;pbv1";
+
+// ============================================================================
+// 1. Hot Window / Cursor / Focus State (v1/s/{sid}/up/meta/state)
+// ============================================================================
+message StateMeta {
+  uint64 seq = 1;
+  uint64 client_mono_ms = 2;
+  uint32 ref_frame_id = 3;      // Most recent screen frame_id emitted
+  uint32 current_ax_rev = 4;    // Current AX tree revision (avoids resending AX)
+
+  uint32 display_id = 5;
+  Rect display_bounds = 6;
+  float display_scale = 7;      // e.g. 2.0 on Retina
+
+  uint32 active_window_id = 8;
+  int32 active_pid = 9;
+  string app_name = 10;
+  string window_title = 11;
+  Rect window_bounds = 12;
+  string active_url = 13;       // Browser URL if available
+
+  Point cursor = 14;
+  string focused_role = 15;
+  string focused_title = 16;
+}
+
+// ============================================================================
+// 2. Accessibility Tree Snapshot / Patch (v1/s/{sid}/up/meta/ax)
+//    Payload may be raw protobuf or zstd-compressed (indicated by MQTT v5
+//    Content-Type: application/x-protobuf+zstd).
+// ============================================================================
+enum AxMode {
+  AX_MODE_UNSPECIFIED = 0;
+  AX_MODE_FULL = 1;
+  AX_MODE_PATCH = 2;
+}
+
+message AxSnapshot {
+  uint32 ax_rev = 1;            // Monotonically increasing per session
+  uint32 base_ax_rev = 2;       // Required when mode == AX_MODE_PATCH
+  AxMode mode = 3;
+  uint64 client_mono_ms = 4;
+  uint32 ref_frame_id = 5;      // Screen frame captured alongside this AX tree
+  uint64 content_hash = 6;      // xxHash64 of canonicalized tree for dedup
+
+  uint32 window_id = 7;
+  Rect window_rect = 8;
+  string focused_node_id = 9;
+  string active_url = 10;
+
+  // For FULL: complete pruned node list. For PATCH: upserted nodes.
+  repeated AxNode nodes = 11;
+  // For PATCH only: node IDs removed since base_ax_rev.
+  repeated string deleted_node_ids = 12;
+  bool truncated = 13;          // True if client hit max_nodes cap
+}
+
+message AxNode {
+  string id = 1;                // Stable or session-scoped element identifier
+  string parent_id = 2;
+  string role = 3;              // e.g. AXButton, AXTextField, AXLink
+  string subrole = 4;
+  string title = 5;
+  string value = 6;
+  string description = 7;
+  Rect screen_rect = 8;         // In display pixel/point coordinates
+  uint32 flags = 9;             // Bitmask: 1=enabled, 2=focused, 4=in_web, 8=editable, 16=selected
+}
+
+// ============================================================================
+// 3. Control Plane Messages (v1/s/{sid}/up/ctrl & v1/s/{sid}/dn/ctrl)
+// ============================================================================
+enum AckMode {
+  ACK_MODE_NONE = 0;            // Class 0: fire-and-forget (MQTT QoS 0)
+  ACK_MODE_RECV = 1;            // Class 1: fast receipt/accept confirmation
+  ACK_MODE_EXEC = 2;            // Class 2: execution-completed business ACK
+}
+
+message Precondition {
+  uint32 expected_frame_id = 1; // Reject if client moved far past this frame
+  uint32 max_frame_drift = 2;   // Optional allowed revision drift (0 = exact)
+  uint32 expected_window_id = 3;
+}
+
+message ControlCommand {
+  string cmd_id = 1;            // UUIDv7 / ULID (also idempotency key)
+  uint64 seq = 2;               // Sender monotonic sequence
+  uint64 sent_mono_ms = 3;
+  uint64 deadline_ms = 4;       // Relative TTL from send time (0 = default 5000ms)
+  AckMode ack_mode = 5;
+  Precondition precondition = 6;
+
+  oneof body {
+    SessionHello session_hello = 10;
+    ClockSync clock_sync = 11;
+    CapturePolicyUpdate capture_policy = 12;
+    RequestKeyframe request_keyframe = 13;
+    RequestAxFull request_ax_full = 14;
+    BargeIn barge_in = 15;
+    GuiAction gui_action = 16;
+    RateHint rate_hint = 17;
+  }
+}
+
+message SessionHello {
+  string client_version = 1;
+  string os = 2;                // "darwin", "windows", "linux"
+  string lane = 3;              // "rt", "media", "single"
+  string audio_codec = 4;       // "opus" | "pcm16"
+  uint32 audio_sample_rate = 5; // 16000 | 24000
+  uint32 audio_frame_ms = 6;    // 20
+  string screen_codec = 7;      // "jpeg" | "webp"
+  uint32 max_screen_width = 8;  // e.g. 1280
+}
+
+message ClockSync {
+  uint64 client_t1_ms = 1;      // Client monotonic send time
+  uint64 server_t2_ms = 2;      // Server receive time (filled on reply)
+  uint64 server_t3_ms = 3;      // Server send time (filled on reply)
+}
+
+message CapturePolicyUpdate {
+  uint32 min_interval_ms = 1;       // e.g. 200ms (~5fps cap)
+  uint32 settle_delay_ms = 2;       // Trailing-edge settle wait, e.g. 100ms
+  uint32 max_width = 3;             // e.g. 960 or 1280
+  uint32 quality = 4;               // 40..90
+  float change_ratio_threshold = 5; // e.g. 0.015 - 0.025
+  bool enable_deltaframe = 6;       // Enable keyframe + multi-rect deltaframe (default true)
+  float keyframe_area_threshold = 7;// Auto-fallback to keyframe if dirty area > 0.35..0.40
+  uint32 max_delta_chain = 8;       // Max consecutive deltaframes before periodic keyframe (e.g. 30)
+  uint32 max_delta_rects = 9;       // Max dirty rects per deltaframe before fallback to keyframe (e.g. 8)
+}
+
+message RequestKeyframe {
+  string reason = 1;                // "init" | "delta_gap" | "resolution_mismatch" | "action_verify"
+  uint32 last_ok_frame_id = 2;      // Last frame_id successfully reconstructed on server
+  bool include_ax = 3;
+}
+
+message RequestAxFull {
+  string reason = 1;            // "patch_miss" | "init"
+}
+
+message BargeIn {
+  string turn_id = 1;
+  string reason = 2;            // "user_speech" | "user_cancel"
+}
+
+message RateHint {
+  uint32 target_max_fps = 1;    // 1..8
+  uint32 target_quality = 2;    // 45..80
+  uint32 target_max_width = 3;  // 640..1440
+  uint32 observed_rtt_ms = 4;
+  float audio_loss_rate = 5;
+}
+
+message GuiAction {
+  string action_type = 1;       // "click" | "double_click" | "type" | "hotkey" | "scroll" | "drag"
+  Point target = 2;
+  Point end_target = 3;         // For drag
+  string text = 4;              // For type
+  repeated string keys = 5;     // For hotkey
+  int32 scroll_dx = 6;
+  int32 scroll_dy = 7;
+  string ax_node_id = 8;        // Optional AX element reference
+  bool emit_post_frame = 9;     // Trigger immediate screen capture after execution
+}
+
+// ============================================================================
+// 4. Control ACK Messages (v1/s/{sid}/up/ctrl/ack & v1/s/{sid}/dn/ctrl/ack)
+// ============================================================================
+enum AckPhase {
+  ACK_PHASE_UNSPECIFIED = 0;
+  ACK_PHASE_ACCEPTED = 1;       // Received & queued / started (intermediate)
+  ACK_PHASE_DONE = 2;           // Terminal success
+  ACK_PHASE_FAILED = 3;         // Terminal execution error
+  ACK_PHASE_EXPIRED = 4;        // Rejected: past deadline_ms
+  ACK_PHASE_STALE_PRECONDITION = 5; // Rejected: screen/window changed
+  ACK_PHASE_DUPLICATE = 6;      // Already executed (replaying cached result)
+}
+
+message ControlAck {
+  string cmd_id = 1;            // Matches ControlCommand.cmd_id
+  AckPhase phase = 2;
+  uint64 received_mono_ms = 3;
+  uint64 completed_mono_ms = 4;
+  uint32 exec_latency_ms = 5;
+  uint32 result_frame_id = 6;   // Optional post-action frame_id
+  uint32 result_ax_rev = 7;
+  string error_code = 8;
+  string error_message = 9;
+  ClockSync clock_sync_reply = 10;
+}
+
+// ============================================================================
+// Shared Geometry Primitives
+// ============================================================================
+message Point {
+  float x = 1;
+  float y = 2;
+}
+
+message Rect {
+  float x = 1;
+  float y = 2;
+  float w = 3;
+  float h = 4;
+}

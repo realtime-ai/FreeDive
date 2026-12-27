@@ -1,11 +1,11 @@
 <p align="center">
-  <img src="Assets/OhMyDive-logo.png" alt="OhMyDive Logo" width="128" />
+  <img src="apps/macos/Assets/OhMyDive-logo.png" alt="OhMyDive Logo" width="128" />
 </p>
 
 <h1 align="center">OhMyDive</h1>
 
 <p align="center">
-  <strong>macOS 实时桌面 Computer Use 助手 &amp; 跨端共享 <code>LiveHarness</code> 核心</strong>
+  <strong>实时多端 Computer Use 一体化仓库 —— macOS、iOS 27+、ESP32-S3 蓝牙硬件外设与 MQTT v5.0 实时网关</strong>
 </p>
 
 <p align="center">
@@ -14,106 +14,91 @@
 
 ---
 
-OhMyDive 是一个面向低延迟人机共驾的实时桌面 Computer Use 助手。它结合 8 FPS 实时屏幕感知、系统无障碍树（AX）精准定位、流式连发与本地四道急刹车、端侧全双工语音输入、面向外部 Agent 的本地 MCP 服务，以及可供 macOS 与 iOS 共用的独立 Swift `LiveHarness` 决策核心。
+**OhMyDive** 是面向低延迟人机协同（Human–AI Co-Pilot）的统一多端 Monorepo，覆盖 macOS 桌面端、iOS 27+ 手机伴侣端、ESP32-S3 蓝牙 HID 硬件外设、Go MQTT v5.0 多模态实时网关及 `sky-server` 异步任务编排设计。macOS 与 iOS 共同直连纯 Foundation 的共享 Swift 核心包 `packages/LiveHarness`，同时将各端感知、界面与安全护栏保持原生隔离。
 
-## 核心能力
+## 模块总览
 
-- **8 FPS 实时感知 + 显著变化门控（`ScreenChangeStream` + `ChangeGate`）**
-  - 基于 `ScreenCaptureKit` 以 8 FPS 监测目标窗口或自动跟随多屏，支持前台窗口智能裁剪、系统防休眠（`PowerAssertion`）及采集流异常指数退避自愈（`CaptureRecoveryPolicy`）。
-- **流式连发 + 本地四道“急刹车”（`StreamedPlanner` + `BurstBrakeGuard`）**
-  - 大模型边输出边执行，单轮最多连发 5 步，第 2–5 步前逐一经过四道本地硬拦截：
-    1. **焦点验证**：盲打输入前若焦点不可编辑或未知，立刻急刹车；
-    2. **突发弹窗拦截**：检测到系统权限框或新弹出的模态对话框立刻停；
-    3. **前台抢窗防护**：前台窗口意外切换为其他应用时立刻停；
-    4. **敏感动作隔离**：发送、发布、删除、支付、聊天回车等不可逆动作禁止搭连发便车，必须停下看最新画面后单独执行。
-- **按需截图与复合验收（`ScreenshotPolicy` + `VerificationReceipt`）**
-  - 纯文件/脚本任务首步免整屏图，命令执行成功返回 `exit=0` + `VERIFY:` 回执或输入框读回一致时免拍整屏，画面指纹相同自动去重；遇到无控件树界面、报错、弹窗、切换应用或模型主动请求 `screenshot` 时强制补图验收。
-- **KV-Cache 友好的上下文裁剪 & 无限长任务看门狗**
-  - `ContextProjection` 采用 32K 工作记忆与 50% → 30% 滞回批量清理，最大化前缀缓存命中率，并配备 HTTP 413 自动缩图重试。
-  - 取消僵硬的总步数上限，通过永不裁剪的置顶进度板（`ProgressBoard`）和两级进展看门狗（`ProgressWatchdog`：自动换策略 → 优雅暂停求助），精准识别来回打转、假动停滞和连续失败。
-- **前台人机共驾（`CoPilotGuard` + `TakeoverMonitor`）**
-  - 合成键鼠事件自带私有标记：用户一动鼠标、点击、滚动或敲键盘，AI 立刻松开已按住的键鼠、作废在途推理并礼让，待用户停手后按最新画面继续。
-  - 连按两次 `Esc` 随时硬急停；检测到 macOS 安全密码输入或密码框时自动暂停注入。
-- **多轮连续对话与中途改口（`MultiTurnSession`）**
-  - 执行途中直接发送新指令即可立刻打断旧推理、保留已执行事实并基于当前屏幕继续推进。
-- **端侧本地语音 & 本地 MCP 桌面底座**
-  - 支持本机 `Qwen3-ASR-1.7B` 流式识别与 `Qwen-Audio-3.1-Jev-Tiny` ONNX 语音判停（见 `VoiceRuntime/`）。
-  - 内置本地 MCP HTTP 服务（默认 `http://127.0.0.1:18791/mcp`），可接入外部编程/办公 Agent 闭环操作桌面应用（见 `scripts/ohmydive-mcp.py` 与 `skills/workbuddy-ohmydive/SKILL.md`）。
+| 模块 | 目录 | 技术栈 | 核心职责 |
+| --- | --- | --- | --- |
+| **共享核心** | [`packages/LiveHarness`](packages/LiveHarness/) | Swift 5.10+ / 纯 Foundation | macOS 与 iOS 共同依赖的跨端核心（`TaskPolicy`、`StepCapabilities`、`MultiTurnSession`、`DualLoopState`、`ProgressBoard`、`ProgressWatchdog`、`DeviceActionExecuting`） |
+| **macOS 桌面端** | [`apps/macos`](apps/macos/) | SwiftPM (macOS 14+) + Python/MLX | 8 FPS `ScreenCaptureKit` + AX 控件树定位、流式 5 步连发与 4 道本地急停、前台人机让权、KV-Cache 批量裁剪、本地 Qwen3-ASR + Jev-Tiny 双工语音、本地 MCP 服务 |
+| **iOS 手机端** | [`apps/ios`](apps/ios/) | Swift 6 / SwiftUI (iOS 27+) | App Store 合规主进程 `ScreenCaptureKit`（无 BroadcastExtension）、深海玻璃 UI、灵动岛、直连 `LiveHarness`、CoreBluetooth ESP32 控制器与内置 Demo 模拟器 |
+| **ESP32 固件** | [`firmware/esp32-stopwatch`](firmware/esp32-stopwatch/) | ESP-IDF 5.5+ / C++20 / NimBLE | M5Stack StopWatch（ESP32-S3R8）免 MFi 复合 BLE HID（多点触控 `0x0D` + 键盘 + 系统键 + Unicode `0x10` + 鼠标）+ GATT 指令服务 + 实体 A/B 安全键 |
+| **实时网关** | [`server/sky-mqtt`](server/sky-mqtt/) | Go 1.23 / MQTT v5.0 / Protobuf | 双车道（`:rt` / `:media`）防队头阻塞网关（内嵌 `mochi-mqtt/v2`）、20ms 音频抖动环、事件驱动 Key/Delta 截帧合成 + PLI 自愈、Zstd AX 存储、Class 0/1/2 双层 ACK |
+| **编排服务端** | [`server/sky-server`](server/sky-server/) | 架构设计 + 离线验证探针 | 低延迟多轮前台对话与可崩溃恢复异步长任务编排设计（SQLite WAL 租约/代次隔离 + Pi 实例隔离验证脚本） |
+| **跨端契约测试** | [`tests/apple-interop`](tests/apple-interop/) | Swift 6 Testing | 验证 `packages/LiveHarness` ↔ `apps/ios/Packages/OhMyDiveCore` 跨端边界契约 |
+| **文档与 Skill** | [`docs/`](docs/), [`skills/`](skills/) | Markdown | 统一架构/协议文档索引（[docs/README.md](docs/README.md)）与 WorkBuddy / MCP 集成 Skill |
 
-## 模块与目录结构
+## 仓库目录规划
 
 ```text
 OhMyDive/
-├── Packages/LiveHarness/       # macOS 14+ / iOS 17+ 共用独立 Swift 包（仅依赖 Foundation）
-│   ├── Sources/LiveHarness/    # TaskPolicy、StepCapabilities、DeviceActionExecuting、AgentAction、
-│   │                           # MultiTurnSession、DualLoopCoordinator、ProgressBoard、ProgressWatchdog
-│   └── Tests/LiveHarnessTests/
-├── Sources/
-│   ├── DiveCore/               # ContextProjection、ScreenshotPolicy、BurstBrakeGuard、CoPilotGuard、
-│   │                           # SafetyPolicy、StreamedPlanner、DeepSeekClient、MCPCore、ComputerMemory
-│   └── SkyDive/                # macOS 原生应用、悬浮面板、屏幕叠加层、语音桥接
-│       ├── MacPlatform/        # MacCaptureSession（采集与断流重建）、MacActionExecutor、EngineConfig
-│       ├── Runtime/            # PlannerTransport（HTTP/2 预热与即时取消）
-│       ├── MCP/                # LocalHTTPServer 与 MCPBridge
-│       └── ModelCredentials.swift  # 运行时环境变量密钥读取（不内置密钥）
-├── VoiceRuntime/               # 端侧 Qwen3-ASR + Qwen-Audio-Jev ONNX 语音流水线
-├── Tests/
-│   ├── DiveCoreTests/          # 核心单元测试
-│   ├── VoiceTests/             # 语音流水线 Python 单元测试
-│   └── AppleInterop/           # 面向 OhMyDive-iOS 的跨包契约联合测试
-├── docs/                       # 架构设计文档（KV-Cache 裁剪、动作审计、全双工语音等）
-├── scripts/                    # 打包、模型准备、基准评测、MCP 桥接与自检脚本
-└── skills/                     # WorkBuddy / MCP 集成 Skill 定义
+├── Makefile                        # 统一构建与全仓测试入口
+├── packages/
+│   └── LiveHarness/                # 独立跨平台 Swift 核心包（macOS 14+ / iOS 17+）
+├── apps/
+│   ├── macos/                      # macOS Computer Use 应用、VoiceRuntime、单测与打包脚本
+│   └── ios/                        # iOS 27+ 手机端（App、WidgetExtension、OhMyDiveCore、OhMyDiveUI、project.yml）
+├── firmware/
+│   └── esp32-stopwatch/            # M5Stack StopWatch ESP32-S3R8 蓝牙 HID + GATT 固件与主机协议单测
+├── server/
+│   ├── sky-mqtt/                   # Go 1.23 MQTT v5.0 多模态网关、双车道 Go SDK 与 proto/protocol.proto
+│   └── sky-server/                 # 异步编排离线探针（SQLite WAL 恢复与 Pi 隔离验证）
+├── tests/
+│   └── apple-interop/              # LiveHarness <-> OhMyDiveCore 跨端契约测试
+├── docs/
+│   ├── README.md                   # 文档总索引
+│   ├── architecture/               # multi-platform-harness、sky-server、sky-mqtt-protocol、interaction-architecture
+│   ├── macos/                      # context-kv-cache、computer-use-action-audit、duplex-voice、development-plan
+│   └── ios/                        # product-and-ui-spec
+├── scripts/
+│   └── check-all.sh                # 一键跑通全仓多端验证脚本
+└── skills/
+    └── workbuddy-ohmydive/         # 外部 Agent 接入本地 MCP 的 Skill 定义
 ```
 
-跨端共享接口说明见 [Packages/LiveHarness/README.md](Packages/LiveHarness/README.md)，更多设计文档见 [docs/context-kv-cache.md](docs/context-kv-cache.md) 与 [docs/duplex.md](docs/duplex.md)。
+## 核心特性
 
-## 环境要求与快速开始
+- **统一能力收敛与安全契约（`packages/LiveHarness`）**：每次观察结合 `TaskPolicy` + `DeviceProfile` + `ObservationEvidence` 动态计算 `StepCapabilities`，确保指引模式零输入、纯视觉/外设模式严格单步核验、急停瞬间清零在途动作。
+- **macOS 实时桌面副驾（`apps/macos`）**：8 FPS 变化门控感知、按需截屏与 `VERIFY:` 回执、流式 5 步连发 + 4 道本地急停护栏（`BurstBrakeGuard`）、人手介入礼貌让权（`CoPilotGuard`）、KV-Cache 批量滞回裁剪（`ContextProjection`）、置顶 `ProgressBoard` + `ProgressWatchdog`、本机 Qwen3-ASR + Jev-Tiny 双工语音及本地 MCP 服务（`http://127.0.0.1:18791/mcp`）。
+- **iOS 27+ 与 ESP32-S3 软硬闭环（`apps/ios` + `firmware/esp32-stopwatch`）**：主进程 `ScreenCaptureKit` 实时看屏，搭配 M5Stack StopWatch 复合 BLE HID + 自定义 GATT 线协议（`ESP32WireProtocol`），支持实体 B 键物理急停、A 键高危确认与断连零重放恢复。
+- **双车道多模态传输与异步编排（`server/sky-mqtt` + `server/sky-server`）**：通过 `:rt`（20ms 音频 + 控制/ACK）与 `:media`（事件驱动 Key/Delta 截帧 + Zstd AX）分离彻底消除 TCP 队头阻塞，配合 `sky-server` 架构实现断线/重启可恢复的后台长任务。
 
-- **系统与工具链**：macOS 14+，Swift 5.10 / Swift 6 工具链（端侧 MLX 语音推荐 Apple Silicon）。
-- **权限**：「帮我执行」需授予「屏幕录制」与「辅助功能」权限；「屏幕指引」仅需「屏幕录制」权限。
+## 快速开始
 
-### 1. 运行测试与构建
+### 一键验证全仓库
 
 ```sh
-# 主工程单元测试
-swift test
+# 依次跑通 LiveHarness、macOS、iOS、Apple Interop、ESP32 C++ 协议、Go MQTT (-race) 与 sky-server 探针
+make check
 
-# 跨端共享包 LiveHarness 单元测试
-swift test --package-path Packages/LiveHarness
-
-# 可选：Python 语音流水线单元测试（使用已配置的语音 venv）
-scripts/check-voice.sh
-
-# 可选：macOS/iOS 跨包契约联合测试（需同级目录存在 OhMyDive-iOS 或设置 OHMYDIVE_IOS_CORE_PATH）
-swift test --package-path Tests/AppleInterop
-
-# Release 构建
-swift build -c release
+# 额外包含 macOS Release 构建
+make check-all
 ```
 
-### 2. 运行时配置密钥
-
-本项目不在源码或安装包中内置任何 API Key。运行前通过环境变量传入密钥（或在应用设置面板中写入本机钥匙串）：
+### 按模块单独运行
 
 ```sh
+# 1. 共享 LiveHarness 核心包测试
+swift test --package-path packages/LiveHarness
+
+# 2. macOS 桌面端测试与启动（密钥从环境变量或钥匙串读取，源码不内嵌任何密钥）
+swift test --package-path apps/macos
 export DEEPSEEK_API_KEY="your-api-key"
-swift run SkyDive
+swift run --package-path apps/macos SkyDive
+
+# 3. iOS 27+ 核心单测、UI 编译、iOS 语法检查与 macOS 原生 SwiftUI 预览
+./apps/ios/scripts/check-all.sh
+swift run --package-path apps/ios/Packages/OhMyDiveUI OhMyDivePreview
+
+# 4. ESP32 StopWatch 主机 C++20 协议单元测试
+./firmware/esp32-stopwatch/scripts/test_host.sh
+
+# 5. Go MQTT v5.0 网关单测与端到端并发测试
+cd server/sky-mqtt && go test -race -v ./...
 ```
 
-### 3. 构建并打包 `OhMyDive.app`
+## 开源协议与第三方声明
 
-```sh
-# 可选：准备本机 Qwen3-ASR 与 Jev-Tiny ONNX 语音运行库
-scripts/setup-omni-asr.sh
-python3 scripts/setup-asr-model.py
-python3 scripts/setup-jev-model.py
-
-# 构建并签名 dist/OhMyDive.app（默认使用 ad-hoc 签名，可通过 OHMYDIVE_SIGN_IDENTITY 指定证书）
-scripts/package.sh
-```
-
-## 开源许可与第三方声明
-
-- 项目主体代码采用 [MIT License](LICENSE)。
-- 第三方组件与资源归属详见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)（包含 `VoiceRuntime/LICENSE` 的 MIT 许可声明，以及 `Sources/SkyDive/BibataCursor.swift` 中引用的 Bibata Modern Classic 光标资源 GPL-3.0 署名）。
+- 本项目自研代码采用 [MIT License](LICENSE) 开源。
+- 仓库内包含或引用的第三方组件与资源（如 `apps/macos/VoiceRuntime/` 的 MIT 语音组件、`apps/macos/Sources/SkyDive/BibataCursor.swift` 的 GPL-3.0 光标资源、M5Stack StopWatch 上游构建引用及 Go 依赖）均已在 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) 中明确标注。
