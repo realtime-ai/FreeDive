@@ -14,31 +14,31 @@
 
 ---
 
-Tell OhMyDive what you want in plain words. It looks at your screen, then clicks, types and scrolls for you, or shows you where to click so you can do it yourself.
+Choose **Act** to let OhMyDive read your screen, click, type and scroll for you. Choose **Guide** to learn the steps and do the clicking yourself.
 
-It works on the Mac today. An iPhone version is in development.
+You can [try it on Mac](docs/getting-started.md) today. The iPhone version is in development.
 
-## What you can ask it
+<p align="center">
+  <img src="docs/images/mac-walkthrough.gif" width="640" alt="The Mac panel opens Calculator in Act mode, then switches to Guide mode to show how to find Downloads in Finder via the Go menu." />
+  <br />
+  <em>Mac interface demo with scripted tasks and results. The app currently uses Chinese.</em>
+</p>
 
-**Let it do the work**
+## Two things to try on your Mac
 
-- "Open Calculator"
-- "Open System Settings and check how much storage is left"
-- "Open the Excalidraw whiteboard and draw a horse"
+Press <kbd>Option</kbd> + <kbd>Shift</kbd> + <kbd>Space</kbd> to open the panel. Clicking a suggestion fills in the request. You can edit it before pressing Return.
 
-**Let it show you how**
+- **Let it act.** Select 帮我执行 (Act), click 打开计算器 (Open Calculator) and press Return. When it finishes, ask a follow-up or click 新对话 (New chat) to start fresh.
+- **Learn the steps.** With Finder open, select 屏幕指引 (Guide), click 查找下载项 (Find Downloads) and press Return. Follow the prompts to choose **Go → Downloads** yourself. If the guide hasn't advanced, click 已完成，下一步 (Next step).
 
-- "Teach me how to connect Bluetooth headphones"
-- "Walk me through changing my display resolution"
-- "Show me how to find the Downloads folder in Finder"
+Try “Open System Settings and check how much storage is left” or “Draw a horse in Excalidraw.” You can also ask for guidance on pairing Bluetooth headphones or changing your display resolution.
 
-The Mac app's interface is currently in Chinese.
+## How does it compare?
 
-## You stay in control
-
-- **Move the mouse or type** and it pauses, then continues from what is on screen once you stop.
-- **Press Esc twice** and it stops right away.
-- **Choose guide mode** and it only points things out. It never clicks or types for you.
+- **Beyond the browser.** [Browser Use](https://github.com/browser-use/browser-use) focuses on web tasks. OhMyDive can also work in native Mac apps like Finder and System Settings.
+- **You choose who clicks.** [UI-TARS Desktop](https://github.com/bytedance/UI-TARS-desktop) also operates a desktop, and [MiniSkydive](https://github.com/MiG-NJU/MiniSkydive) supports real-time voice interruptions. OhMyDive puts hands-on guidance alongside automation in one panel. In Guide mode, it points out the next step without clicking or typing for you.
+- **Step in without restarting.** Move the mouse or type during a task and OhMyDive pauses, discards queued actions and checks the updated screen before continuing. Press <kbd>Esc</kbd> twice to stop completely.
+- **Change course by voice.** With [voice control](docs/macos/duplex-voice.md) set up, you can ask for a progress update or correct the task mid-run. Speech is transcribed on your Mac.
 
 > [!IMPORTANT]
 > When it works on your Mac for you, it does **not** ask before each step, including steps such as sending a message or paying, and it can also run commands on your computer. Watch it while it works, and use guide mode for anything sensitive.
