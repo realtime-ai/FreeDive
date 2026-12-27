@@ -22,6 +22,7 @@ struct SkyDiveApp {
               SkyDive --sim <目录>            使用夹具截图与控件清单验证 DeepSeek 流式快决策（不采集屏幕、不点击）
               SkyDive --preview-overlay <png>  离线渲染运行光标与点击涟漪预览
               SkyDive --preview-completion <png> 离线渲染任务完成结果胶囊与光标对勾预览
+              SkyDive --preview-phone <目录>    离线渲染 iPhone 窗口的各个状态，不需要连接 iPhone
               SkyDive --live-overlay <目录>     真实显示运行光标与点击涟漪并抓取本进程窗口截图
               SkyDive --panel-selfcheck [--voice] 进程内检查悬浮面板交互与语音控制台（锁屏时也可用）
               SkyDive --click-effect-check <目录> 走真实 InputController 点击链路验证点击涟漪
@@ -167,6 +168,16 @@ struct SkyDiveApp {
                 exit(0)
             }
             RunLoop.main.run()
+            return
+        }
+
+        if args.count >= 3 && args[1] == "--preview-phone" {
+            let app = NSApplication.shared
+            app.setActivationPolicy(.accessory)
+            Task { @MainActor in
+                exit(await PhoneWindowPreview.render(to: args[2]) ? 0 : 1)
+            }
+            app.run()
             return
         }
 

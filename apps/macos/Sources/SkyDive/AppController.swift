@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import SwiftUI
 import DiveCore
 
@@ -10,6 +11,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let takeover = TakeoverMonitor()
     private lazy var session = SkyDiveSession(overlay: overlay, takeover: takeover)
     private var mcpHost: MCPBridgeHost?
+    private var phoneWindow: PhoneWindowController?
+    private var targetObserver: AnyCancellable?
     var testSession: SkyDiveSession { session }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -69,6 +72,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
         floating.delegate = self
 
         self.panel = floating
+        observeTarget()
         resizePanel(to: floating.frame.size)
         floating.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
@@ -97,6 +101,26 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 } catch {
                     RunLogger.appendLine("MCP server failed to start: \(error.localizedDescription)")
                 }
+            }
+        }
+    }
+
+    /// The iPhone window comes and goes with what the tasks work on.
+    private func observeTarget() {
+        session.phone.onStopRequest = { [weak self] in
+            self?.session.stop(reason: "已在 iPhone 窗口停止任务", expandPanel: true)
+        }
+        targetObserver = session.$target.removeDuplicates().sink { [weak self] target in
+            guard let self else { return }
+            switch target {
+            case .phone:
+                let window = phoneWindow ?? PhoneWindowController(phone: session.phone) { [weak self] in
+                    self?.session.target = .mac
+                }
+                phoneWindow = window
+                window.show()
+            case .mac:
+                phoneWindow?.hide()
             }
         }
     }
@@ -167,6 +191,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
         mcpHost = nil
         session.voice.model.shutdown()
         session.stop()
+        session.phone.close()
         overlay.hide()
         takeover.stop()
         shortcut = nil
@@ -177,6 +202,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
         mcpHost = nil
         session.voice.model.shutdown()
         session.stop()
+        session.phone.close()
         overlay.hide()
         takeover.stop()
         shortcut = nil

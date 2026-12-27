@@ -1,0 +1,25 @@
+name: Temporary macOS build
+on:
+  push:
+    branches: [claude/project-thread-g6pj7t]
+permissions:
+  contents: read
+jobs:
+  swift:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - run: swift --version
+      - run: swift build --package-path apps/macos --build-tests 2>&1 | grep -E "error|warning|Compiling|Build" | tail -150; exit ${PIPESTATUS[0]}
+      - run: swift test --package-path apps/macos --skip-build 2>&1 | tail -40; exit ${PIPESTATUS[0]}
+      - run: apps/macos/.build/debug/SkyDive --preview-phone preview
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: preview, path: preview }
+  helper:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo test --locked --manifest-path apps/macos/PhoneHelper/Cargo.toml 2>&1 | tail -60; exit ${PIPESTATUS[0]}
+      - run: cargo build --release --locked --manifest-path apps/macos/PhoneHelper/Cargo.toml 2>&1 | tail -5; exit ${PIPESTATUS[0]}
+      - run: ls -la apps/macos/PhoneHelper/target/release/ohmydive-phone; apps/macos/PhoneHelper/target/release/ohmydive-phone --version

@@ -317,6 +317,49 @@ struct CommandPanel: View {
     private var windowPickerMenu: some View {
         Menu {
             Button {
+                session.target = .phone
+            } label: {
+                Label("操作 iPhone", systemImage: session.target == .phone ? "checkmark" : "iphone")
+            }
+            .disabled(session.isWorking)
+            if session.target == .phone {
+                Button {
+                    session.target = .mac
+                } label: {
+                    Label("回到操作 Mac", systemImage: "macwindow")
+                }
+                .disabled(session.isWorking)
+            } else {
+                Divider()
+                macScopeItems
+            }
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: scopeIcon)
+                    .font(.system(size: 11))
+                Text(session.selectedWindowLabel)
+                    .font(.system(size: 12, weight: .medium))
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 9)
+            .frame(height: 26)
+            .background(Color.primary.opacity(0.06), in: Capsule())
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+        .onTapGesture { session.refreshWindows() }
+        .help("选择操作对象：iPhone、跟随前台的 Mac 窗口、单块显示器或单个窗口")
+    }
+
+    private var scopeIcon: String {
+        if session.target == .phone { return "iphone" }
+        if session.captureScope.lockedDisplayID != nil { return "display" }
+        return session.availableDisplays.count > 1 && session.captureScope == .auto ? "display.2" : "macwindow"
+    }
+
+    private var macScopeItems: some View {
+        Group {
+            Button {
                 session.captureScope = .auto
             } label: {
                 Label("自动跟随前台（多屏自动切换）", systemImage: session.captureScope == .auto ? "checkmark" : "display.2")
@@ -357,29 +400,14 @@ struct CommandPanel: View {
                 Divider()
                 Button("刷新列表") { session.refreshWindows() }
             }
-        } label: {
-            HStack(spacing: 4) {
-                Image(systemName: session.captureScope.lockedDisplayID != nil ? "display" : (session.availableDisplays.count > 1 && session.captureScope == .auto ? "display.2" : "macwindow"))
-                    .font(.system(size: 11))
-                Text(session.selectedWindowLabel)
-                    .font(.system(size: 12, weight: .medium))
-                    .lineLimit(1)
-            }
-            .padding(.horizontal, 9)
-            .frame(height: 26)
-            .background(Color.primary.opacity(0.06), in: Capsule())
         }
-        .menuStyle(.borderlessButton)
-        .fixedSize()
-        .onTapGesture { session.refreshWindows() }
-        .help("选择观察范围：多屏自动跟随、锁定单块显示器或单个窗口")
     }
 
     // MARK: - Idle
 
     private var modeSwitch: some View {
         HStack(spacing: 6) {
-            modeButton(.act, icon: "bolt.fill", hint: "由助手操作电脑")
+            modeButton(.act, icon: "bolt.fill", hint: session.target == .phone ? "由助手操作 iPhone" : "由助手操作电脑")
             modeButton(.guide, icon: "cursorarrow.rays", hint: "我来操作，逐步提示")
         }
         .padding(4)
@@ -420,7 +448,7 @@ struct CommandPanel: View {
         VStack(alignment: .leading, spacing: 10) {
             VStack(alignment: .leading, spacing: 12) {
                 HStack {
-                    TextField("想在电脑上做什么？", text: $session.promptText)
+                    TextField(session.target == .phone ? "想在 iPhone 上做什么？" : "想在电脑上做什么？", text: $session.promptText)
                         .textFieldStyle(.plain)
                         .font(.system(size: 18, weight: .medium))
                         .focused($inputFocused)
@@ -477,7 +505,16 @@ struct CommandPanel: View {
 
             HStack(spacing: 7) {
                 Text("试试").font(.caption).foregroundStyle(.secondary)
-                if session.mode == .act {
+                if session.target == .phone {
+                    if session.mode == .act {
+                        quickChip("查看电量", icon: "battery.75percent", command: "打开设置，查看电池健康")
+                        quickChip("设个闹钟", icon: "alarm", command: "在时钟里设一个明天早上 7:30 的闹钟")
+                        quickChip("查天气", icon: "cloud.sun", command: "打开天气，告诉我明天要不要带伞")
+                    } else {
+                        quickChip("打开深色模式", icon: "moon", command: "教我打开深色模式")
+                        quickChip("清理空间", icon: "internaldrive", command: "带我看看哪些 App 占的空间最多")
+                    }
+                } else if session.mode == .act {
                     quickChip("打开计算器", icon: "plus.forwardslash.minus", command: "打开计算器")
                     quickChip("白板画马", icon: "scribble.variable", command: "打开 Excalidraw 白板，画一匹马")
                     quickChip("查看存储空间", icon: "internaldrive", command: "打开系统设置，查看剩余存储空间")
