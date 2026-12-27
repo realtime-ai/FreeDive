@@ -100,11 +100,13 @@ void publish_status()
         buf, sizeof(buf),
         "{\"t\":\"status\",\"product\":\"OhMyDive-Click\",\"hw\":\"M5StopWatch-ESP32S3\",\"ui\":\"pocketjs\","
         "\"ble_connected\":%s,\"ble_encrypted\":%s,\"hid_ready\":%s,\"gatt_sub\":%s,"
-        "\"emergency_stopped\":%s,\"wifi\":false,\"battery\":%u,\"actions\":%lu,\"heap\":%u}",
+        "\"emergency_stopped\":%s,\"wifi\":false,\"battery\":%u,\"actions\":%lu,\"heap\":%u,\"psram\":%u,\"psram_total\":%u}",
         st.connected ? "true" : "false", st.encrypted ? "true" : "false", st.hid_ready ? "true" : "false",
         st.gatt_subscribed ? "true" : "false", st.emergency_stopped ? "true" : "false",
         static_cast<unsigned>(g_battery.load()), static_cast<unsigned long>(st.actions_sent),
-        static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)));
+        static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
+        static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM)),
+        static_cast<unsigned>(heap_caps_get_total_size(MALLOC_CAP_SPIRAM)));
     ble::send_event(buf);
 }
 
