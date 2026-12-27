@@ -25,8 +25,9 @@ enum PermissionNeed: String, CaseIterable, Identifiable {
     }
 
     var settingsURL: URL? {
-        let anchor = self == .accessibility ? "Privacy_Accessibility" : "Privacy_ScreenCapture"
-        return URL(string: "x-apple.systempreferences:com.apple.preference.security?\(anchor)")
+        self == .accessibility
+            ? PermissionBundleResolver.accessibilitySettingsURL
+            : PermissionBundleResolver.screenRecordingSettingsURL
     }
 }
 
@@ -73,6 +74,7 @@ final class SkyDiveSession: ObservableObject {
     @Published var showHistory = false
     @Published var shortcutRegistered = false
     @Published var taskTitle = ""
+    private var taskLogger: RunLogger?
 
     // Target capture scope (.auto = follow active window across displays, or lock a display/window)
     @Published var availableDisplays: [DisplayDescriptor] = []
@@ -91,13 +93,27 @@ final class SkyDiveSession: ObservableObject {
     let phone = PhoneSession()
     private lazy var phoneEngine = PhoneAgentEngine(phone: phone)
 
-    // Permissions (managed inline in panel settings + lightweight onboarding card)
+    // Permissions (managed inline in panel settings + drag-to-authorize onboarding card)
     @Published var accessibilityTrusted = AXIsProcessTrusted()
     @Published var screenRecordingAllowed = CGPreflightScreenCaptureAccess()
     @Published var permissionReminderDismissed = false
     @Published var screenRecordingNeedsRestart = false
+    @Published var draggedAppForPermission = false
+    @Published var permissionDragHint: String?
     private var permissionWatch: Task<Void, Never>?
     private var lastMissingPermissions: Set<PermissionNeed> = []
+
+    var draggableAppURL: URL? {
+        PermissionBundleResolver.resolveAppBundleURL()
+    }
+
+    var shouldOfferPostDragRestart: Bool {
+        PermissionBundleResolver.shouldOfferPostDragRestart(
+            screenRecordingGranted: screenRecordingAllowed,
+            screenRecordingNeedsRestart: screenRecordingNeedsRestart,
+            didDragApp: draggedAppForPermission
+        )
+    }
 
     // Task state & multi-turn session
     @Published var state = TaskSessionState()
@@ -263,6 +279,7 @@ final class SkyDiveSession: ObservableObject {
             )
         }
 
+        taskLogger = nil
         let config = EngineConfig(
             policy: TaskPolicy(
                 mode: .act,
@@ -305,6 +322,8 @@ final class SkyDiveSession: ObservableObject {
             }
             self.voice.syncDesktopActive(true)
             do {
+                let logger = RunLogger(fileURL: RunLogger.defaultLogURL())
+                self.taskLogger = logger
                 try await engine.run(
                     goal: trimmed,
                     apiKey: ModelCredentials.apiKey,
@@ -315,7 +334,7 @@ final class SkyDiveSession: ObservableObject {
                         guard let self, self.activeTaskGeneration == runGen else { return }
                         self.sharedContextThread = updated
                     },
-                    logger: RunLogger(fileURL: RunLogger.defaultLogURL()),
+                    logger: logger,
                     emit: { [weak self] event in
                         guard let self, self.activeTaskGeneration == runGen, self.state.activeID == taskID else { return }
                         self.state.receive(event, from: taskID)
@@ -555,23 +574,53 @@ final class SkyDiveSession: ObservableObject {
         }
         lastMissingPermissions = missing
         if missing.isEmpty {
+            permissionDragHint = nil
             stopPermissionWatch()
         }
     }
 
-    func requestPermission(_ need: PermissionNeed) {
-        switch need {
-        case .accessibility:
-            let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true]
-            accessibilityTrusted = AXIsProcessTrustedWithOptions(options as CFDictionary)
-        case .screenRecording:
-            screenRecordingAllowed = CGRequestScreenCaptureAccess()
-        }
-        refreshPermissions()
+    func openPermissionSettings(_ need: PermissionNeed) {
         if let url = need.settingsURL {
             NSWorkspace.shared.open(url)
         }
+        permissionDragHint = "已打开「\(need.title)」设置，按住左侧图标直接拖进列表即可"
+        refreshPermissions()
         startPermissionWatch()
+    }
+
+    func requestPermission(_ need: PermissionNeed) {
+        openPermissionSettings(need)
+    }
+
+    func handlePermissionDragStarted() {
+        permissionDragHint = "松手放入「系统设置」列表即可添加授权"
+        startPermissionWatch()
+    }
+
+    func handlePermissionDragEnded(succeeded: Bool) {
+        refreshPermissions()
+        startPermissionWatch()
+        if !screenRecordingAllowed {
+            draggedAppForPermission = true
+            permissionDragHint = "拖入「屏幕与系统音频录制」后，点击「重启生效」即可完成授权"
+        } else if !accessibilityTrusted {
+            permissionDragHint = "已拖入系统设置，正在自动检测辅助功能授权状态…"
+        } else {
+            permissionDragHint = nil
+        }
+    }
+
+    func handlePermissionTileTap() {
+        let preferred: PermissionNeed = !screenRecordingAllowed ? .screenRecording : (missingPermissions.first ?? .screenRecording)
+        openPermissionSettings(preferred)
+    }
+
+    func revealAppInFinder() {
+        if let url = draggableAppURL {
+            NSWorkspace.shared.activateFileViewerSelecting([url])
+        } else {
+            NSWorkspace.shared.open(URL(fileURLWithPath: "/Applications"))
+        }
     }
 
     func dismissPermissionReminder() {
@@ -737,6 +786,43 @@ final class SkyDiveSession: ObservableObject {
         }
     }
 
+    /// Copies the current task's timestamped JSONL lines from the unified `ohmydive.jsonl` log.
+    func copyAITrace() -> Bool {
+        let logURL = taskLogger?.currentTrace?.url ?? ExecutionTrace.defaultLogURL()
+        let content: String?
+        if let trace = taskLogger?.currentTrace, !trace.writeFailed, let url = trace.url {
+            content = ExecutionTrace.extractRunLines(from: url, runID: trace.runID)
+        } else {
+            content = ExecutionTrace.readRecentLines(from: logURL, limit: 200)
+        }
+        guard let content, !content.isEmpty else { return false }
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        return pb.setString(content, forType: .string)
+    }
+
+    /// Copies the recent unified AI log timeline (across tasks) from `ohmydive.jsonl`.
+    func copyRecentAITrace(limit: Int = 200) -> Bool {
+        let logURL = taskLogger?.currentTrace?.url ?? ExecutionTrace.defaultLogURL()
+        guard let content = ExecutionTrace.readRecentLines(from: logURL, limit: limit),
+              !content.isEmpty else { return false }
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        return pb.setString(content, forType: .string)
+    }
+
+    /// Reveals the unified `ohmydive.jsonl` log file (or its parent directory) in Finder.
+    func revealAITraceInFinder() {
+        let logURL = ExecutionTrace.defaultLogURL()
+        if FileManager.default.fileExists(atPath: logURL.path) {
+            NSWorkspace.shared.activateFileViewerSelecting([logURL])
+        } else {
+            let dir = logURL.deletingLastPathComponent()
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            NSWorkspace.shared.open(dir)
+        }
+    }
+
     /// Copies the structured execution trajectory (plus raw `last-run.log` if present)
     /// to the system clipboard for easy debugging and reproduction.
     func copyExecutionTrace() {
@@ -869,6 +955,7 @@ final class SkyDiveSession: ObservableObject {
             ? "已停掉旧任务，正切换到新指令…"
             : (plan.turn.kind == .followUp ? "正在结合前文继续执行（第 \(plan.turn.index) 轮）…" : "正在准备任务…")
         guard let taskID = state.start(maxSteps: maxSteps ?? 0, message: startMessage) else { return }
+        taskLogger = nil
 
         let config = EngineConfig(
             policy: TaskPolicy(
@@ -928,6 +1015,8 @@ final class SkyDiveSession: ObservableObject {
                                               taskID: taskID, generation: runGen)
                     return
                 }
+                let logger = RunLogger(fileURL: Conversation.replayPath == nil ? RunLogger.defaultLogURL() : nil)
+                self.taskLogger = logger
                 try await engine.run(
                     goal: trimmed,
                     apiKey: ModelCredentials.apiKey,
@@ -939,7 +1028,7 @@ final class SkyDiveSession: ObservableObject {
                         guard let self, self.activeTaskGeneration == runGen || self.conversation.turns.contains(where: { $0.generation == runGen }) else { return }
                         self.sharedContextThread = updated
                     },
-                    logger: RunLogger(fileURL: Conversation.replayPath == nil ? RunLogger.defaultLogURL() : nil),
+                    logger: logger,
                     emit: { [weak self] event in
                         guard let self, self.activeTaskGeneration == runGen, self.state.activeID == taskID else { return }
                         self.state.receive(event, from: taskID)
@@ -1007,6 +1096,22 @@ final class SkyDiveSession: ObservableObject {
     }
 
     private func runOnPhone(goal: String, priorContext: String?, thread: ContextThread, taskID: UUID, generation: UInt64) async throws {
+        let logger = RunLogger(fileURL: RunLogger.defaultLogURL())
+        taskLogger = logger
+        let trace = logger.startTrace(mode: mode)
+        do {
+            try await runPhoneSteps(goal: goal, priorContext: priorContext, thread: thread, taskID: taskID,
+                                    generation: generation, logger: logger, trace: trace)
+            trace.finish()
+        } catch {
+            let reason = Task.isCancelled ? ExecutionTrace.Reason.cancelled : RunLogger.classify(error)
+            trace.finish(reason == .cancelled ? .cancelled : .failed, reason: reason)
+            throw error
+        }
+    }
+
+    private func runPhoneSteps(goal: String, priorContext: String?, thread: ContextThread, taskID: UUID, generation: UInt64,
+                               logger: RunLogger, trace: ExecutionTrace) async throws {
         try await phoneEngine.run(
             goal: goal,
             guide: mode == .guide,
@@ -1014,13 +1119,14 @@ final class SkyDiveSession: ObservableObject {
             maxSteps: maxSteps,
             priorContext: priorContext,
             thread: thread,
-            logger: RunLogger(fileURL: RunLogger.defaultLogURL()),
+            logger: logger,
             callbacks: .init(
                 threadChanged: { [weak self] updated in
                     guard let self, self.activeTaskGeneration == generation || self.conversation.turns.contains(where: { $0.generation == generation }) else { return }
                     self.sharedContextThread = updated
                 },
                 emit: { [weak self] event in
+                    trace.observe(event)
                     guard let self, self.activeTaskGeneration == generation, self.state.activeID == taskID else { return }
                     self.state.receive(event, from: taskID)
                     switch event {
@@ -1031,13 +1137,15 @@ final class SkyDiveSession: ObservableObject {
                 confirm: { [weak self] _ in
                     guard let self else { return false }
                     self.compact = false
-                    return await withTaskCancellationHandler {
+                    let approved = await withTaskCancellationHandler {
                         await withCheckedContinuation { cont in
                             if Task.isCancelled { cont.resume(returning: false) } else { self.confirmationContinuation = cont }
                         }
                     } onCancel: {
                         Task { @MainActor in self.rejectPendingAction() }
                     }
+                    trace.approval(approved)
+                    return approved
                 },
                 waitForGuideAdvance: { [weak self] in
                     guard let self else { return }

@@ -441,6 +441,40 @@ final class AgentEngine {
         waitForGuideAdvance: @escaping @MainActor () async -> Void,
         onTakeover: @escaping @MainActor (String) -> Void
     ) async throws {
+        let trace = logger.startTrace(mode: config.policy.mode)
+        do {
+            try await runSteps(goal: goal, apiKey: apiKey, config: config,
+                               priorConversationContext: priorConversationContext, initialContextThread: initialContextThread,
+                               specID: specID, onContextThreadUpdate: onContextThreadUpdate, logger: logger, trace: trace,
+                               emit: { event in trace.observe(event); emit(event) },
+                               setCompact: setCompact, confirm: { request in
+                                   let approved = await confirm(request)
+                                   trace.approval(approved)
+                                   return approved
+                               }, waitForGuideAdvance: waitForGuideAdvance, onTakeover: onTakeover)
+            trace.finish()
+        } catch {
+            let reason = Task.isCancelled ? ExecutionTrace.Reason.cancelled : RunLogger.classify(error)
+            trace.finish(reason == .cancelled ? .cancelled : reason == .interrupted ? .interrupted : .failed, reason: reason)
+            throw error
+        }
+    }
+
+    private func runSteps(
+        goal: String,
+        apiKey: String?,
+        config: EngineConfig,
+        priorConversationContext: String?,
+        initialContextThread: ContextThread?,
+        specID: String?,
+        onContextThreadUpdate: (@MainActor (ContextThread) -> Void)?,
+        logger: RunLogger, trace: ExecutionTrace,
+        emit: @escaping @MainActor (TaskEvent) -> Void,
+        setCompact: @escaping @MainActor (Bool) -> Void,
+        confirm: @escaping @MainActor (ConfirmationRequest) async -> Bool,
+        waitForGuideAdvance: @escaping @MainActor () async -> Void,
+        onTakeover: @escaping @MainActor (String) -> Void
+    ) async throws {
         let policy = config.policy
         let settings = config.capture
         logger.log("START mode=\(policy.mode.rawValue) decision=\(policy.decisionMode.rawValue) reflect=\(policy.reflectMode.rawValue) goal=\(goal)")
@@ -462,6 +496,9 @@ final class AgentEngine {
         }
         // 1. Instant local zero-latency shortcut for trivial single-step OS commands in Act mode.
         if policy.mode == .act, let localAction = LocalCommand.parse(goal) {
+            trace.beginStep(1)
+            defer { trace.endStep() }
+            trace.decision(localAction, route: .local)
             if case .hit(let snap) = speculativeCoordinator.consumeIfValid(
                 specID: specID,
                 goal: goal,
@@ -481,7 +518,9 @@ final class AgentEngine {
             // accepts no arbitrary GUI actions, and this branch is act-only.
             let localContext = MacActionContext(snapshot: emptySnap, windowFrame: .zero, targetPID: 0,
                                                 expectedYieldGen: nil, isChainedStep: false)
-            try await input.perform(localAction, in: localContext) {}
+            try await input.traced(localAction, route: .local, trace: trace) {
+                try await input.perform(localAction, in: localContext) {}
+            }
             if policy.useComputerMemory {
                 memory.record(appName: "macOS", windowTitle: "", visibleText: "", goal: goal, actionSummary: localAction.shortDescription, outcome: "本地直达完成")
             }
@@ -740,6 +779,7 @@ final class AgentEngine {
 
             case .suspendForHuman(let reason, let suspendSummary):
                 logger.log("WATCHDOG_SUSPEND reason=\(reason)")
+                trace.note(.watchdog)
                 progressBoard.recordOpenIssue("持续无进展已暂停：\(reason)")
                 contextThread.setPinnedProgressBoard(progressBoard.flushForContext())
                 syncProgressBoardToUI()
@@ -839,6 +879,7 @@ final class AgentEngine {
             overlay.pauseRunningCursorForHuman()
             emit(.observing("检测到系统安全密码输入态，已自动暂停键鼠输入，请手动完成输入…", appName: appName))
             logger.log("SECURE_INPUT_PAUSE app=\(appName) pid=\(pid)")
+            trace.note(.secureInput)
             let deadline = monotonicMs() + 120_000
             while monotonicMs() < deadline {
                 try Task.checkCancellation()
@@ -862,6 +903,7 @@ final class AgentEngine {
             overlay.clearTarget()
             input.emergencyReleaseAllHeldInputs()
             logger.log("STEP \(stepIndex) HUMAN_YIELD_NACK gen=\(takeover.yieldGeneration) reason=\(reason)")
+            trace.note(.humanYield)
             await takeover.waitForHumanMouseSettle()
             try Task.checkCancellation()
             if let takeoverReason { throw UserInterruption(takeoverReason) }
@@ -889,6 +931,8 @@ final class AgentEngine {
         var stepIndex = 0
         while true {
             stepIndex += 1
+            trace.beginStep(stepIndex)
+            defer { trace.endStep() }
             if let cap = policy.maxSteps, stepIndex > cap {
                 throw Failure("已达到设定的最大步骤上限（\(cap) 步），已自动停止")
             }
@@ -1074,6 +1118,7 @@ final class AgentEngine {
             }
             if let takeoverReason { throw UserInterruption(takeoverReason) }
             if observedSpeech != speechGeneration {
+                trace.note(.speech)
                 capture.stream.forceNextFrame()
                 continue
             }
@@ -1107,6 +1152,9 @@ final class AgentEngine {
             }
             let cropLog = isCroppedWindow ? "\(Int(decisionRect.width))x\(Int(decisionRect.height))" : "full"
             logger.log("STEP \(stepIndex) FRAME axMs=\(axMs) ageMs=\(Int(monotonicMs() - frame.receivedMs)) rev=\(frame.revision) timedOut=\(frameResult.timedOut) ratio=\(String(format: "%.3f", frame.metrics.ratio)) hash=\(frame.metrics.screenHash) total=\(frame.stats.totalFrames) sig=\(frame.stats.significantFrames) crop=\(cropLog) app=\(activeContext.appName)(\(activeContext.pid)) title=\(activeContext.windowTitle) axCount=\(axSnapshot.elements.count) focused=\(axSnapshot.focusedField ?? "none")")
+            trace.frame(pid: activeContext.pid, app: activeContext.appName, revision: frame.revision,
+                        hash: frame.metrics.screenHash, ageMs: Int(monotonicMs() - frame.receivedMs),
+                        timedOut: frameResult.timedOut, controls: axSnapshot.elements.count, axMs: axMs)
 
             if policy.useComputerMemory {
                 memory.record(
@@ -1150,6 +1198,7 @@ final class AgentEngine {
                 hasControlEvidence: evidence.hasControls
             ))
             let shouldAttachScreenshot = screenshotDecision.shouldAttachImage
+            trace.planning(attachImage: shouldAttachScreenshot, waitMs: waitMs)
             if !shouldAttachScreenshot {
                 omittedScreenshotCount += 1
             }
@@ -1365,6 +1414,7 @@ final class AgentEngine {
 
                                 case .action(let parsedAction, let endsStep):
                                     let action = parsedAction.filledLabel { axSnapshot.element(id: $0)?.model.title }
+                                    trace.decision(action, route: .stream)
                                     if action.isTerminal {
                                         terminalAction = action
                                         return true
@@ -1373,6 +1423,7 @@ final class AgentEngine {
                                     // An endsStep action (wait/scroll/back/…) is the last line anyway, so it may end the burst.
                                     if !executedActions.isEmpty && !endsStep && !StreamedPlanner.isAllowedChainedFollowUp(action) {
                                         logger.log("STEP \(stepIndex) STREAM_STOP_CHAIN action=\(action.shortDescription)")
+                                        trace.skip(action, reason: .chainDisallowed)
                                         return true
                                     }
                                     // If line 1 clicked a non-editable navigation target (e.g. a contact/search result/tab),
@@ -1381,6 +1432,7 @@ final class AgentEngine {
                                         switch action {
                                         case .click, .doubleClick, .tripleClick, .rightClick, .middleClick, .modifierClick, .type, .replace:
                                             logger.log("STEP \(stepIndex) STREAM_STOP_AFTER_NAV_CLICK action=\(action.shortDescription)")
+                                            trace.skip(action, reason: .navigation)
                                             return true
                                         default:
                                             break
@@ -1417,6 +1469,7 @@ final class AgentEngine {
                                         throw HumanYielded(reason: takeover.lastYieldReason ?? "人工操作", generation: takeover.yieldGeneration)
                                     }
                                     if observedSpeech != speechGeneration {
+                                        trace.note(.speech)
                                         streamStopNeeded = true
                                         return true
                                     }
@@ -1434,6 +1487,7 @@ final class AgentEngine {
                                             burstBrakeCount += 1
                                             hadErrorOrBrakeOnLastStep = true
                                             logger.log("STEP \(stepIndex) BURST_BRAKE kind=\(kind.rawValue) action=\(action.shortDescription)")
+                                            trace.skip(action, reason: .brake)
                                             reflectionHint = plannerHint
                                             emit(.observing(userNotice, appName: activeContext.appName))
                                             streamStopNeeded = true
@@ -1442,6 +1496,7 @@ final class AgentEngine {
                                     }
                                     if let id = action.requestedElementID, axSnapshot.element(id: id)?.model.enabled != true {
                                         logger.log("STEP \(stepIndex) STREAM_SKIP invalid AX id=\(id)")
+                                        trace.skip(action, reason: .invalidElement)
                                         reflectionHint = "上个控件编号不存在或已禁用，按当前控件列表重新定位。"
                                         streamStopNeeded = true
                                         return true
@@ -1451,12 +1506,14 @@ final class AgentEngine {
                                         switch loopStatus {
                                         case .ok: break
                                         case .needsReflection(let hint):
+                                            trace.skip(action, reason: .loopRetry)
                                             reflectionHint = hint
                                             forceSyncReflectNext = true
                                             emit(.observing("检测到重复尝试，交由 DeepSeek 决策…", appName: activeContext.appName))
                                             streamStopNeeded = true
                                             return true
                                         case .stop(let reason):
+                                            trace.skip(action, reason: .loopStop)
                                             guard !loopEscalatedToDeepSeek else { throw Failure(reason) }
                                             loopEscalatedToDeepSeek = true
                                             logger.log("STEP \(stepIndex) LOOP_ESCALATE_DEEPSEEK reason=\(reason)")
@@ -1484,6 +1541,7 @@ final class AgentEngine {
                                         switch typeGuard {
                                         case .ok: break
                                         case .needsReflection(let hint):
+                                            trace.skip(action, reason: .loopRetry)
                                             logger.log("STEP \(stepIndex) STREAM_BLOCK_DUP_TYPE text=\(typedText)")
                                             reflectionHint = hint
                                             forceSyncReflectNext = true
@@ -1491,6 +1549,7 @@ final class AgentEngine {
                                             streamStopNeeded = true
                                             return true
                                         case .stop(let reason):
+                                            trace.skip(action, reason: .loopStop)
                                             guard !loopEscalatedToDeepSeek else { throw Failure(reason) }
                                             loopEscalatedToDeepSeek = true
                                             logger.log("STEP \(stepIndex) LOOP_ESCALATE_DEEPSEEK dup_type=\(typedText)")
@@ -1506,6 +1565,7 @@ final class AgentEngine {
                                     let lineTargetRect = input.resolveTargetRect(action: action, snapshot: axSnapshot, windowFrame: activeContext.windowRect)
 
                                     if isFirstLine && !input.hasEditableTarget(action: action, snapshot: axSnapshot, windowFrame: activeContext.windowRect, pid: activeContext.pid) {
+                                        trace.skip(action, reason: .notEditable)
                                         reflectionHint = "上一步的输入动作没有落在可编辑控件上，请先聚焦输入框或提供它的 #编号。"
                                         forceSyncReflectNext = true
                                         streamStopNeeded = true
@@ -1524,6 +1584,7 @@ final class AgentEngine {
                                     )
                                     switch safety {
                                     case .block(let reason):
+                                        trace.skip(action, reason: .safety)
                                         reflectionHint = "上个动作被本地安全策略拦截：\(reason)。请改选安全的操作或结束任务。"
                                         forceSyncReflectNext = true
                                         streamStopNeeded = true
@@ -1559,31 +1620,37 @@ final class AgentEngine {
                                     }
 
                                     if case .wait(let waitMs, _) = action {
-                                        let maxWait = min(waitMs, 1500)
-                                        let waitDeadline = monotonicMs() + Double(maxWait)
-                                        let minDebounce = monotonicMs() + 180
-                                        let startRev = capture.stream.currentRevision
-                                        while monotonicMs() < waitDeadline {
-                                            try Task.checkCancellation()
-                                            if let takeoverReason { throw UserInterruption(takeoverReason) }
-                                            if takeover.yieldGeneration != stepYieldGen || takeover.isYielding {
-                                                throw HumanYielded(reason: takeover.lastYieldReason ?? "人工操作", generation: takeover.yieldGeneration)
+                                        try await input.traced(action, route: .stream, trace: trace) {
+                                            let maxWait = min(waitMs, 1500)
+                                            let waitDeadline = monotonicMs() + Double(maxWait)
+                                            let minDebounce = monotonicMs() + 180
+                                            let startRev = capture.stream.currentRevision
+                                            while monotonicMs() < waitDeadline {
+                                                try Task.checkCancellation()
+                                                if let takeoverReason { throw UserInterruption(takeoverReason) }
+                                                if takeover.yieldGeneration != stepYieldGen || takeover.isYielding {
+                                                    throw HumanYielded(reason: takeover.lastYieldReason ?? "人工操作", generation: takeover.yieldGeneration)
+                                                }
+                                                if monotonicMs() >= minDebounce && capture.stream.currentRevision > startRev { break }
+                                                try await Task.sleep(for: .milliseconds(30))
                                             }
-                                            if monotonicMs() >= minDebounce && capture.stream.currentRevision > startRev { break }
-                                            try await Task.sleep(for: .milliseconds(30))
                                         }
                                     } else if case .switchDisplay(let displayIndex) = action {
-                                        let resolved = try await WindowLocator.resolveDisplay(byIndex: displayIndex)
-                                        try await retargetDisplay(to: resolved.display, excludingApp: resolved.selfApp, reason: "switch_display(\(displayIndex))")
-                                        explicitlyPinnedDisplayID = resolved.display.displayID
+                                        try await input.traced(action, route: .stream, trace: trace) {
+                                            let resolved = try await WindowLocator.resolveDisplay(byIndex: displayIndex)
+                                            try await retargetDisplay(to: resolved.display, excludingApp: resolved.selfApp, reason: "switch_display(\(displayIndex))")
+                                            explicitlyPinnedDisplayID = resolved.display.displayID
+                                        }
                                     } else {
                                         do {
                                             let context = MacActionContext(snapshot: axSnapshot, windowFrame: activeContext.windowRect,
                                                                            targetPID: activeContext.pid, expectedYieldGen: stepYieldGen,
                                                                            isChainedStep: !isFirstLine)
-                                            try await capabilities.dispatch(action, to: input, context: context, chained: context.isChainedStep) {
-                                                try capture.validateTarget(action, rect: lineTargetRect, element: resolvedEl,
-                                                                           lockedWindow: settings.lockedWindowID, observed: frame)
+                                            try await input.traced(action, route: .stream, trace: trace) {
+                                                try await capabilities.dispatch(action, to: input, context: context, chained: context.isChainedStep) {
+                                                    try capture.validateTarget(action, rect: lineTargetRect, element: resolvedEl,
+                                                                               lockedWindow: settings.lockedWindowID, observed: frame)
+                                                }
                                             }
                                         } catch let failErr as Failure where action.isShellCommand || { if case .openApp = action { return true }; return false }() {
                                             overlay.clearTarget()
@@ -2015,6 +2082,7 @@ final class AgentEngine {
                             }
                         } else {
                             logger.log("STEP \(stepIndex) STREAM_HTTP status=\(statusCode) -> fallback structured")
+                            trace.fallback(httpStatus: statusCode)
                         }
                     } catch is CancellationError {
                         if takeover.yieldGeneration != stepYieldGen || takeover.isYielding {
@@ -2043,6 +2111,7 @@ final class AgentEngine {
                         } else {
                             if handledByStream { throw error }
                             logger.log("STEP \(stepIndex) STREAM_ERR \(error.localizedDescription) -> fallback structured")
+                            trace.fallback(httpStatus: nil)
                         }
                     }
                 }
@@ -2091,6 +2160,7 @@ final class AgentEngine {
             }
             let latencyMs = Int(monotonicMs() - decideStart)
             logger.log("STEP \(stepIndex) DECIDE path=\(decision.path.rawValue) ms=\(latencyMs) action=\(decision.action.shortDescription) fp=\(decision.action.fingerprint) confirm=\(decision.requiresConfirmation) thought=\(decision.thought)")
+            trace.decision(decision.action, route: policy.mode == .guide ? .guide : .structured)
             timing.waitMs += waitMs
             timing.decideMs += latencyMs
             timing.steps += 1
@@ -2157,6 +2227,7 @@ final class AgentEngine {
 
             if let id = decision.action.requestedElementID, axSnapshot.element(id: id)?.model.enabled != true {
                 logger.log("STEP \(stepIndex) SKIP invalid AX id=\(id)")
+                trace.skip(decision.action, reason: .invalidElement)
                 reflectionHint = "上个控件编号不存在或已禁用，按当前控件列表重新定位。"
                 capture.stream.forceNextFrame()
                 continue
@@ -2173,12 +2244,14 @@ final class AgentEngine {
                 switch typeGuard {
                 case .ok: break
                 case .needsReflection(let hint):
+                    trace.skip(decision.action, reason: .loopRetry)
                     reflectionHint = hint
                     forceSyncReflectNext = true
                     emit(.observing("拦截重复输入，交由 DeepSeek 决策…", appName: activeContext.appName))
                     capture.stream.forceNextFrame()
                     continue
                 case .stop(let reason):
+                    trace.skip(decision.action, reason: .loopStop)
                     guard !loopEscalatedToDeepSeek else { throw Failure(reason) }
                     loopEscalatedToDeepSeek = true
                     logger.log("STEP \(stepIndex) LOOP_ESCALATE_DEEPSEEK dup_type=\(typedText)")
@@ -2194,12 +2267,14 @@ final class AgentEngine {
             case .ok:
                 break
             case .needsReflection(let hint):
+                trace.skip(decision.action, reason: .loopRetry)
                 reflectionHint = hint
                 forceSyncReflectNext = true
                 emit(.observing("检测到重复尝试，交由 DeepSeek 决策…", appName: activeContext.appName))
                 capture.stream.forceNextFrame()
                 continue
             case .stop(let reason):
+                trace.skip(decision.action, reason: .loopStop)
                 guard !loopEscalatedToDeepSeek else { throw Failure(reason) }
                 loopEscalatedToDeepSeek = true
                 logger.log("STEP \(stepIndex) LOOP_ESCALATE_DEEPSEEK reason=\(reason)")
@@ -2227,6 +2302,7 @@ final class AgentEngine {
             )
             switch safety {
             case .block(let reason):
+                trace.skip(decision.action, reason: .safety)
                 reflectionHint = "上个动作被本地安全策略拦截：\(reason)。请改选安全的操作或结束任务。"
                 forceSyncReflectNext = true
                 capture.stream.forceNextFrame()
@@ -2304,6 +2380,7 @@ final class AgentEngine {
                 }
 
                 if !input.hasEditableTarget(action: decision.action, snapshot: axSnapshot, windowFrame: activeContext.windowRect, pid: activeContext.pid) {
+                    trace.skip(decision.action, reason: .notEditable)
                     reflectionHint = "上一步的输入动作没有落在可编辑控件上（缺少 element_id，或所给坐标处不是输入框），已跳过未执行。请在无障碍树中找到输入框（AXTextArea / AXTextField / AXSearchField，它们排在列表最前面）并提供它的 element_id 后重试。"
                     forceSyncReflectNext = true
                     emit(.observing("输入目标不是可编辑控件，已跳过并要求重选", appName: activeContext.appName))
@@ -2312,26 +2389,31 @@ final class AgentEngine {
                 }
 
                 if case .wait(let waitMs, _) = decision.action {
-                    // Event-driven wait: wake up immediately when 8 FPS stream detects a significant change.
-                    let maxWait = min(waitMs, 1500)
-                    let waitDeadline = monotonicMs() + Double(maxWait)
-                    let minDebounce = monotonicMs() + 180
-                    let startRev = capture.stream.currentRevision
-                    while monotonicMs() < waitDeadline {
-                        try Task.checkCancellation()
-                        if let takeoverReason { throw UserInterruption(takeoverReason) }
-                        if monotonicMs() >= minDebounce && capture.stream.currentRevision > startRev {
-                            break
+                    try await input.traced(decision.action, route: .structured, trace: trace) {
+                        // Event-driven wait: wake up immediately when 8 FPS stream detects a significant change.
+                        let maxWait = min(waitMs, 1500)
+                        let waitDeadline = monotonicMs() + Double(maxWait)
+                        let minDebounce = monotonicMs() + 180
+                        let startRev = capture.stream.currentRevision
+                        while monotonicMs() < waitDeadline {
+                            try Task.checkCancellation()
+                            if let takeoverReason { throw UserInterruption(takeoverReason) }
+                            if monotonicMs() >= minDebounce && capture.stream.currentRevision > startRev {
+                                break
+                            }
+                            try await Task.sleep(for: .milliseconds(30))
                         }
-                        try await Task.sleep(for: .milliseconds(30))
                     }
                 } else if case .switchDisplay(let displayIndex) = decision.action {
-                    let resolved = try await WindowLocator.resolveDisplay(byIndex: displayIndex)
-                    try await retargetDisplay(to: resolved.display, excludingApp: resolved.selfApp, reason: "switch_display(\(displayIndex))")
-                    explicitlyPinnedDisplayID = resolved.display.displayID
+                    try await input.traced(decision.action, route: .structured, trace: trace) {
+                        let resolved = try await WindowLocator.resolveDisplay(byIndex: displayIndex)
+                        try await retargetDisplay(to: resolved.display, excludingApp: resolved.selfApp, reason: "switch_display(\(displayIndex))")
+                        explicitlyPinnedDisplayID = resolved.display.displayID
+                    }
                 } else {
                     try await waitForSpeech()
                     if observedSpeech != speechGeneration {
+                        trace.note(.speech)
                         overlay.clearTarget()
                         capture.stream.forceNextFrame()
                         emit(.observing("语音打断后重新观察", appName: activeContext.appName))
@@ -2342,12 +2424,14 @@ final class AgentEngine {
                         let context = MacActionContext(snapshot: axSnapshot, windowFrame: activeContext.windowRect,
                                                        targetPID: activeContext.pid, expectedYieldGen: stepYieldGen,
                                                        isChainedStep: false)
-                        try await capabilities.dispatch(decision.action, to: input, context: context, chained: context.isChainedStep) {
-                            try capture.validateTarget(decision.action, rect: targetRect, element: resolvedElement,
-                                                       lockedWindow: settings.lockedWindowID, observed: frame)
-                            if let targetRect {
-                                let point = CGPoint(x: targetRect.midX, y: targetRect.midY)
-                                logger.log("STEP \(stepIndex) TARGET point=\(point) frame=\(capture.frame) ageMs=\(Int(monotonicMs()-frame.receivedMs))")
+                        try await input.traced(decision.action, route: .structured, trace: trace) {
+                            try await capabilities.dispatch(decision.action, to: input, context: context, chained: context.isChainedStep) {
+                                try capture.validateTarget(decision.action, rect: targetRect, element: resolvedElement,
+                                                           lockedWindow: settings.lockedWindowID, observed: frame)
+                                if let targetRect {
+                                    let point = CGPoint(x: targetRect.midX, y: targetRect.midY)
+                                    logger.log("STEP \(stepIndex) TARGET point=\(point) frame=\(capture.frame) ageMs=\(Int(monotonicMs()-frame.receivedMs))")
+                                }
                             }
                         }
                     } catch let stale as TargetGeometry.Stale {
@@ -2394,6 +2478,7 @@ final class AgentEngine {
                 do {
                     if capabilities.allowsChaining && !decision.followUpActions.isEmpty {
                         for (idx, followAction) in decision.followUpActions.enumerated() {
+                            trace.decision(followAction, route: .followUp)
                             try Task.checkCancellation()
                             if let takeoverReason { throw UserInterruption(takeoverReason) }
                             if takeover.yieldGeneration != stepYieldGen || takeover.isYielding {
@@ -2410,6 +2495,7 @@ final class AgentEngine {
                             // Probe after settling, so focus and speech are checked at dispatch time.
                             try await Task.sleep(for: .milliseconds(45))
                             if observedSpeech != speechGeneration || voiceOccupied {
+                                trace.note(.speech)
                                 capture.stream.forceNextFrame()
                                 break
                             }
@@ -2423,6 +2509,7 @@ final class AgentEngine {
                                 burstBrakeCount += 1
                                 hadErrorOrBrakeOnLastStep = true
                                 logger.log("STEP \(stepIndex) FOLLOW_UP_BRAKE kind=\(kind.rawValue) action=\(followAction.shortDescription)")
+                                trace.skip(followAction, reason: .brake)
                                 reflectionHint = plannerHint
                                 emit(.observing(userNotice, appName: activeContext.appName))
                                 break
@@ -2432,19 +2519,23 @@ final class AgentEngine {
                                 let fg = loopGuard.checkTypeText(followText, appName: activeContext.appName, windowTitle: activeContext.windowTitle, focusedField: axSnapshot.focusedField)
                                 if fg != .ok {
                                     logger.log("STEP \(stepIndex) FOLLOW_UP blocked duplicate type: \(followText)")
+                                    trace.skip(followAction, reason: .duplicateInput)
                                     break
                                 }
                             }
                             if !input.hasEditableTarget(action: followAction, snapshot: axSnapshot, windowFrame: activeContext.windowRect, pid: activeContext.pid) {
                                 logger.log("STEP \(stepIndex) FOLLOW_UP skipped non-editable target: \(followAction.shortDescription)")
+                                trace.skip(followAction, reason: .notEditable)
                                 break
                             }
                             do {
                                 let context = MacActionContext(snapshot: axSnapshot, windowFrame: activeContext.windowRect,
                                                                targetPID: activeContext.pid, expectedYieldGen: stepYieldGen,
                                                                isChainedStep: true)
-                                try await capabilities.dispatch(followAction, to: input, context: context, chained: context.isChainedStep) {
-                                    try capture.stream.requireActiveCapture()
+                                try await input.traced(followAction, route: .followUp, trace: trace) {
+                                    try await capabilities.dispatch(followAction, to: input, context: context, chained: context.isChainedStep) {
+                                        try capture.stream.requireActiveCapture()
+                                    }
                                 }
                             } catch let interrupted as CaptureStreamInterrupted {
                                 followUpCaptureInterrupted = interrupted

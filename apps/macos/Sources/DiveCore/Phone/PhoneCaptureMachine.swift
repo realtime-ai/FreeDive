@@ -20,7 +20,7 @@ public struct PhoneCaptureMachine: Equatable {
     /// Unplugging can surface as a session error just before the device disappears.
     static let errorGrace: TimeInterval = 1
 
-    public enum Input: Equatable {
+    public enum Input: Equatable, Sendable {
         case start
         case stop
         /// nil = granted.
