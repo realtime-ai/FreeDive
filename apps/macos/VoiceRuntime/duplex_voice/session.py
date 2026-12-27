@@ -5,7 +5,16 @@ from collections import deque
 from time import monotonic
 from .stream import ASRInput
 from .controller import Planner, combine
-from .policy import TIMING, STOP, compact, decide, takeover, switches_topic
+from .policy import (
+    TIMING,
+    STOP,
+    compact,
+    decide,
+    evaluate_speculative,
+    is_high_risk,
+    takeover,
+    switches_topic,
+)
 from .ports import (
     AudioFrame,
     EchoCanceller,
@@ -52,6 +61,7 @@ class VoiceSession:
         self.lines = []
         self.heard = 0
         self.frame_id = 0
+        self._spec_seq = 0
         self.input_stream = None
         self.reset_input()
 
@@ -89,6 +99,19 @@ class VoiceSession:
         self.last_voice = None
         self.vad_ms = self.vad_count = 0
         self.timing = {}
+        self.spec_candidate_key = ""
+        self.spec_candidate_text = ""
+        self.spec_candidate_since = 0.0
+        self.spec_candidate_frame = 0
+        self.spec_attempts = 0
+        self.spec_last_dispatch_at = 0.0
+        self.spec_last_dispatch_frame = 0
+        self.spec_active_id = None
+        self.spec_active_key = None
+        self.spec_active_text = None
+        self.spec_active_tier = None
+        self.spec_high_risk = False
+        self.spec_high_risk_notified = False
 
     async def emit(self, kind, **values):
         await self.output.event({"kind": kind, "turn": self.turn, **values})
@@ -213,6 +236,109 @@ class VoiceSession:
             await self.stop()
             await self.emit("speech")
 
+    def speculative_is_desktop(self, text: str) -> bool:
+        return False
+
+    async def start_speculative(self, spec_id: int, text: str, tier: str):
+        pass
+
+    async def _on_speculative_cancelled(self, spec_id: int, tier: str, reason: str):
+        pass
+
+    async def cancel_speculative(self, reason: str = "cancelled"):
+        spec_id = self.spec_active_id
+        tier = self.spec_active_tier
+        if spec_id is None:
+            return
+        self.spec_active_id = None
+        self.spec_active_key = None
+        self.spec_active_text = None
+        self.spec_active_tier = None
+        await self._on_speculative_cancelled(spec_id, tier or "readonly", reason)
+
+    def claim_speculative(self, text: str):
+        key = compact(text)
+        if self.spec_active_id is None or not key or key != self.spec_active_key:
+            return None
+        claimed = (self.spec_active_id, self.spec_active_tier)
+        self.spec_active_id = None
+        self.spec_active_key = None
+        self.spec_active_text = None
+        self.spec_active_tier = None
+        return claimed
+
+    def _spec_elapsed_ms(self, since_ts: float, since_frame: int) -> float:
+        wall_ms = (monotonic() - since_ts) * 1000.0 if since_ts > 0 else 0.0
+        frame_ms = max(0, self.frame_id - since_frame) * 32.0
+        return max(wall_ms, frame_ms)
+
+    async def _observe_speculative_caption(
+        self, caption: str, *, tail_ready: bool = False, done_p: float | None = None
+    ):
+        text = caption.strip()
+        key = compact(text)
+        if not key:
+            return
+        now = monotonic()
+        if is_high_risk(text):
+            self.spec_high_risk = True
+            await self.cancel_speculative("high_risk_blocked")
+            if not self.spec_high_risk_notified:
+                self.spec_high_risk_notified = True
+                await self.emit(
+                    "speculative",
+                    state="blocked_high_risk",
+                    tier="high_risk",
+                    reason="命中高危动作，禁用抢跑",
+                )
+            return
+        if self.spec_active_key is not None and key != self.spec_active_key:
+            await self.cancel_speculative("text_changed")
+        if key != self.spec_candidate_key:
+            self.spec_candidate_key = key
+            self.spec_candidate_text = text
+            self.spec_candidate_since = now
+            self.spec_candidate_frame = self.frame_id
+        else:
+            self.spec_candidate_text = text
+        if self.spec_active_key == key:
+            return
+        stable_ms = self._spec_elapsed_ms(
+            self.spec_candidate_since, self.spec_candidate_frame
+        )
+        since_last_ms = (
+            self._spec_elapsed_ms(
+                self.spec_last_dispatch_at, self.spec_last_dispatch_frame
+            )
+            if self.spec_attempts > 0
+            else float(TIMING.speculative_cooldown_ms)
+        )
+        decision = evaluate_speculative(
+            text,
+            voiced=self.voiced,
+            overlap=self.overlap,
+            spoken=self.echo_reference,
+            stable_ms=stable_ms,
+            since_last_ms=since_last_ms,
+            attempts=self.spec_attempts,
+            done_p=done_p,
+            is_desktop=self.speculative_is_desktop(text),
+            tail_ready=tail_ready,
+            high_risk_latched=self.spec_high_risk,
+        )
+        if not decision.allow:
+            return
+        self._spec_seq += 1
+        spec_id = self._spec_seq
+        self.spec_attempts += 1
+        self.spec_last_dispatch_at = now
+        self.spec_last_dispatch_frame = self.frame_id
+        self.spec_active_id = spec_id
+        self.spec_active_key = key
+        self.spec_active_text = text
+        self.spec_active_tier = decision.tier
+        await self.start_speculative(spec_id, text, decision.tier)
+
     async def partial(self, pcm, probe=False, stream=None):
         stream = stream or self.input_stream
         if probe:
@@ -235,17 +361,21 @@ class VoiceSession:
             if len(compact(caption)) >= 3 and not self.quiet:
                 self.planner.preview(caption, self.overlap, self.context())
             await self.emit("partial", text=caption)
+            await self._observe_speculative_caption(caption)
 
     async def prepare_tail(self, stream, pcm, stats):
         start = monotonic()
         result = await stream.update(pcm)
         stats["asr_tail_ms"] = elapsed(start)
         if stream is self.input_stream and self.quiet >= TIMING.asr_tail:
+            caption = "".join(self.previous_parts) + result["text"]
             self.planner.preview(
-                "".join(self.previous_parts) + result["text"],
+                caption,
                 self.overlap,
                 self.context(),
             )
+            if caption.strip():
+                await self._observe_speculative_caption(caption, tail_ready=True)
 
     async def finalize(self, pcm):
         stream, tail = self.input_stream, self.tail
@@ -341,6 +471,7 @@ class VoiceSession:
             done_p=verdict["done_p"],
             interrupt_p=verdict["interrupt_p"],
             first_p=self.first_p,
+            high_risk=self.spec_high_risk or is_high_risk(text),
         )
         plan = None
         if self.controller and choice.action not in ("stop", "ignore", "hold"):
@@ -359,10 +490,19 @@ class VoiceSession:
             )
         await self.trace(choice.action, choice.reason, verdict)
         if choice.action == "ignore":
+            await self.cancel_speculative("ignore")
             self.reset_input()
             await self.emit("resume")
         elif choice.action in ("answer", "local", "stop"):
             timing, origin = self.timing, self.last_voice
+            if choice.action in ("answer", "local"):
+                claimed = self.claim_speculative(text)
+                if claimed is None:
+                    await self.cancel_speculative("final_mismatch")
+                else:
+                    timing = {**timing, "speculative_used": 1}
+            else:
+                await self.cancel_speculative("stop")
             self.reset_input()
             if choice.action == "stop" and compact(text) not in STOP:
                 await self.stop()
@@ -377,11 +517,18 @@ class VoiceSession:
             self.first_p = verdict["done_p"]
             self.pending = text
             self.wait_frames = choice.retry_at
+            if choice.retry_at is None:
+                await self.cancel_speculative("hold")
+            else:
+                await self._observe_speculative_caption(
+                    text, tail_ready=True, done_p=verdict["done_p"]
+                )
             await self.emit("hold", text=text, review=choice.retry_at is not None)
 
     async def wait_for_speech(self):
         # The only exits from a hold are more speech, explicit send, cancel or discard.
         if self.quiet >= TIMING.expire:
+            await self.cancel_speculative("expired")
             await self.trace("discard", "长时间没有续说，已丢弃，未发送")
             self.reset_input()
             await self.emit("resume")
@@ -434,6 +581,7 @@ class VoiceSession:
             self.recent_quiet.clear()
             self.stored_quiet = 0
             if self.pending is not None:
+                await self.cancel_speculative("resumed_speech")
                 await self.emit("speech")
                 self.resumed_from = self.pending, len(self.frames), self.voiced
                 self.pending = self.first_p = None
@@ -453,6 +601,13 @@ class VoiceSession:
             return
         if self.rolling and not self.rolling.done():
             return
+        if (
+            self.spec_candidate_text
+            and self.spec_active_key is None
+            and not self.spec_high_risk
+            and self.pending is None
+        ):
+            await self._observe_speculative_caption(self.spec_candidate_text)
         if self.wait_frames is None:
             await self.wait_for_speech()
         elif self.quiet >= self.wait_frames:
@@ -465,6 +620,7 @@ class VoiceSession:
         elif len(self.frames) >= 750 and self.quiet == 0:
             if self.preview:
                 self.preview.cancel()
+            await self.cancel_speculative("rollover")
             self.resumed_from = None
             self.rolling = self.spawn(self.rollover, b"".join(self.frames))
             self.frames = []
@@ -496,6 +652,8 @@ class VoiceSession:
                 self.last_voice,
             )
             await self.trace("manual", "手动确认发送")
+            if self.claim_speculative(text) is None:
+                await self.cancel_speculative("manual_mismatch")
             self.reset_input()
             await self.respond(text, timing=timing, origin=origin)
         elif kind == "finish_input":
@@ -512,10 +670,15 @@ class VoiceSession:
                 pcm = b"".join(self.frames)
                 result = await self.finalize(pcm) if pcm else {"text": ""}
                 text = "".join(self.previous_parts) + result.get("text", "")
+            text = text.strip()
+            if text:
+                if self.claim_speculative(text) is None:
+                    await self.cancel_speculative("finish_mismatch")
+            else:
+                await self.cancel_speculative("finish_empty")
             self.reset_input()
             self.vad.reset()
             self.aec.reset()
-            text = text.strip()
             if text:
                 await self.trace("manual", "手动结束收音并提交")
                 await self.respond(text, timing={**timing, "manual": True}, origin=origin)
@@ -525,6 +688,7 @@ class VoiceSession:
             for task in (self.preview, self.judging, self.rolling):
                 if task:
                     task.cancel()
+            await self.cancel_speculative(kind)
             self.reset_input()
             self.vad.reset()
             self.aec.reset()
@@ -553,6 +717,7 @@ class VoiceSession:
     async def close(self):
         if self.closed:
             return
+        await self.cancel_speculative("close")
         self.closed = True
         self.planner.clear()
         self.aec.reset()

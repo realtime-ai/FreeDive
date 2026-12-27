@@ -83,6 +83,7 @@ class LiveSession(LocalSession):
         self.idle_after = 0
         self.responder = self.compose
         self.wake = asyncio.Event()
+        self._spec_qa = None
 
     async def ready(self, *, reference):
         await super().ready(reference=reference)
@@ -205,6 +206,66 @@ class LiveSession(LocalSession):
         await super().stop()
         self.idle_after = monotonic() + 0.4
         self.wake.set()
+
+    def _is_readonly_fast_candidate(self, text: str) -> bool:
+        name = compact(text)
+        if not name:
+            return False
+        if name in PAUSE or name in CONTINUE:
+            return False
+        if CANCEL.search(name) or STATUS.search(name):
+            return False
+        if any(re.fullmatch(pattern, name) for pattern in SOCIAL.values()):
+            return False
+        if self.weather_request(text) is not None:
+            return False
+        if SEARCH.search(name) or DEEP.search(name):
+            return False
+        return True
+
+    def _drop_spec_qa(self):
+        entry = self._spec_qa
+        self._spec_qa = None
+        if entry is not None:
+            _, _, task = entry
+            if not task.done():
+                task.cancel()
+
+    async def start_speculative(self, spec_id: int, text: str, tier: str):
+        if tier != "readonly" or self.busy or self.paused:
+            return
+        if not self._is_readonly_fast_candidate(text):
+            return
+        self._drop_spec_qa()
+        candidate_history = (
+            [{"role": "user", "content": text}]
+            if switches_topic(text)
+            else (self.history + [{"role": "user", "content": text}])[-16:]
+        )
+
+        async def prefetch():
+            return await self.fast_tool(self.http, candidate_history)
+
+        task = asyncio.create_task(prefetch())
+        self._spec_qa = (spec_id, compact(text), task)
+        await self.emit(
+            "speculative",
+            state="started",
+            tier="readonly",
+            spec_id=f"spec-{spec_id}",
+            text=text,
+        )
+
+    async def _on_speculative_cancelled(self, spec_id: int, tier: str, reason: str):
+        if self._spec_qa is not None and self._spec_qa[0] == spec_id:
+            self._drop_spec_qa()
+            await self.emit(
+                "speculative",
+                state="cancelled",
+                tier="readonly",
+                spec_id=f"spec-{spec_id}",
+                reason=reason,
+            )
 
     async def control(self, event):
         kind = event.get("kind")
@@ -383,15 +444,43 @@ class LiveSession(LocalSession):
         if SEARCH.search(name):
             reply = "#SEARCH"
         elif DEEP.search(name):
+            self._drop_spec_qa()
             return None
         else:
             started = monotonic()
-            try:
-                reply = await self.fast_tool(self.http, messages)
-            except Exception:
-                return "暂时没能回答，请再试一次。"
-            finally:
-                metrics["fast_ms"] = round((monotonic() - started) * 1000)
+            spec_entry = self._spec_qa
+            self._spec_qa = None
+            if spec_entry is not None and spec_entry[1] == name:
+                spec_id, _, spec_task = spec_entry
+                was_ready = spec_task.done()
+                try:
+                    reply = await spec_task
+                    metrics["speculative_hit"] = 1
+                    metrics["speculative_ready"] = int(was_ready)
+                    await self.emit(
+                        "speculative",
+                        state="hit",
+                        tier="readonly",
+                        spec_id=f"spec-{spec_id}",
+                    )
+                except asyncio.CancelledError:
+                    try:
+                        reply = await self.fast_tool(self.http, messages)
+                    except Exception:
+                        return "暂时没能回答，请再试一次。"
+                except Exception:
+                    return "暂时没能回答，请再试一次。"
+                finally:
+                    metrics["fast_ms"] = round((monotonic() - started) * 1000)
+            else:
+                if spec_entry is not None and not spec_entry[2].done():
+                    spec_entry[2].cancel()
+                try:
+                    reply = await self.fast_tool(self.http, messages)
+                except Exception:
+                    return "暂时没能回答，请再试一次。"
+                finally:
+                    metrics["fast_ms"] = round((monotonic() - started) * 1000)
         if reply == "#SEARCH":
             self.tasks.start(
                 "search",
@@ -434,5 +523,6 @@ class LiveSession(LocalSession):
         return job.metrics
 
     async def close(self):
+        self._drop_spec_qa()
         await self.tasks.close()
         await super().close()

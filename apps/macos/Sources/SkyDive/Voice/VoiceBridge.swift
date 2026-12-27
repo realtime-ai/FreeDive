@@ -44,6 +44,7 @@ final class VoiceBridge: NSObject {
 
     private func cancel() {
         queued = nil
+        session?.cancelVoicePrePlan(specID: nil, reason: "voice_ended")
         guard owner != nil else { return }
         owner = nil
         session?.voiceFloor(false)
@@ -51,11 +52,30 @@ final class VoiceBridge: NSObject {
     }
 
     private func receive(_ message: Message) {
-        guard let session, let id = message["task_id"] as? String, !id.isEmpty else { return }
+        guard let session else { return }
+        switch message["kind"] as? String {
+        case "desktop_preplan":
+            guard Conversation.replayPath == nil,
+                  let specID = message["spec_id"] as? String, !specID.isEmpty,
+                  let goal = message["text"] as? String, !goal.isEmpty,
+                  let mode = message["mode"] as? String, ["guide", "execute"].contains(mode) else { return }
+            session.prepareVoicePrePlan(specID: specID, goal: goal, guide: mode == "guide")
+            return
+        case "desktop_preplan_cancel":
+            let specID = message["spec_id"] as? String
+            let reason = message["reason"] as? String ?? "cancelled"
+            session.cancelVoicePrePlan(specID: specID, reason: reason)
+            return
+        default:
+            break
+        }
+        guard let id = message["task_id"] as? String, !id.isEmpty else { return }
         switch message["kind"] as? String {
         case "desktop_stop":
+            session.cancelVoicePrePlan(specID: nil, reason: "desktop_stop")
             if session.isWorking { session.stop(reason: "已根据语音指令停止") }
         case "desktop_cancel":
+            session.cancelVoicePrePlan(specID: nil, reason: "desktop_cancel")
             if queued == id { queued = nil }
             if owner == id { cancel() }
         case "desktop_next":
@@ -64,6 +84,7 @@ final class VoiceBridge: NSObject {
             guard let goal = message["text"] as? String, !goal.isEmpty,
                   let mode = message["mode"] as? String, ["guide", "execute"].contains(mode),
                   owner != id && queued != id else { return }
+            let specID = message["spec_id"] as? String
             if Conversation.replayPath != nil {
                 guard mode == "execute", LocalCommand.parse(goal) == .openApp(name: "Calculator") else {
                     result(id, "测试仅支持打开计算器。")
@@ -75,7 +96,7 @@ final class VoiceBridge: NSObject {
                 // then hand off seamlessly to the new voice goal within the same multi-turn session.
                 owner = nil
                 queued = id
-                session.submitVoice(goal, guide: mode == "guide")
+                session.submitVoice(goal, guide: mode == "guide", specID: specID)
                 owner = id
                 queued = nil
                 guideStep = nil
@@ -90,7 +111,7 @@ final class VoiceBridge: NSObject {
                 self.owner = id
                 self.guideStep = nil
                 self.request = nil
-                session.submitVoice(goal, guide: mode == "guide")
+                session.submitVoice(goal, guide: mode == "guide", specID: specID)
                 if !session.isWorking { self.finish("未启动桌面任务。") }
             }
         default: break
@@ -146,6 +167,13 @@ struct CallStrip: View {
                 Circle().fill(model.muted ? .orange : .green).frame(width: 7, height: 7)
             }
             Text(model.state).fontWeight(.medium)
+            if !model.speculativeStatus.isEmpty {
+                Text(model.speculativeStatus)
+                    .font(.system(size: 10, weight: .semibold))
+                    .padding(.horizontal, 6).padding(.vertical, 2)
+                    .background(Color.accentColor.opacity(0.16), in: Capsule())
+                    .foregroundStyle(Color.accentColor)
+            }
             Text(subtitle)
                 .foregroundStyle(.secondary).lineLimit(1).truncationMode(.head)
             Spacer(minLength: 0)

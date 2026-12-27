@@ -4,6 +4,7 @@ import asyncio
 import os
 import re
 from duplex_voice.controller import SOCIAL
+from duplex_voice.policy import is_high_risk
 from live_session import (
     LiveSession,
     PAUSE,
@@ -118,6 +119,73 @@ class SkySession(LiveSession):
     progress = ""
     confirming = False
     guiding = False
+    _spec_desktop = None
+
+    def speculative_is_desktop(self, text: str) -> bool:
+        if self.desktop is not None or self.confirming:
+            return False
+        action, goal = intent(
+            text,
+            False,
+            direct=(self.voice_target == "panel"),
+            default_mode=self.panel_mode,
+        )
+        return action in ("execute", "guide") and bool(goal)
+
+    async def start_speculative(self, spec_id: int, text: str, tier: str):
+        if tier == "desktop":
+            if self.desktop is not None or self.confirming:
+                return
+            action, goal = intent(
+                text,
+                False,
+                direct=(self.voice_target == "panel"),
+                default_mode=self.panel_mode,
+            )
+            if action not in ("execute", "guide") or not goal or is_high_risk(goal):
+                return
+            if self._spec_desktop is not None:
+                old_id = self._spec_desktop[0]
+                self._spec_desktop = None
+                await self.emit(
+                    "desktop_preplan_cancel",
+                    spec_id=f"spec-{old_id}",
+                    reason="superseded",
+                )
+            self._spec_desktop = (spec_id, action, goal, compact(goal))
+            await self.emit(
+                "desktop_preplan",
+                spec_id=f"spec-{spec_id}",
+                mode=action,
+                text=goal,
+            )
+            await self.emit(
+                "speculative",
+                state="started",
+                tier="desktop",
+                spec_id=f"spec-{spec_id}",
+                text=goal,
+            )
+            return
+        await super().start_speculative(spec_id, text, tier)
+
+    async def _on_speculative_cancelled(self, spec_id: int, tier: str, reason: str):
+        if self._spec_desktop is not None and self._spec_desktop[0] == spec_id:
+            self._spec_desktop = None
+            await self.emit(
+                "desktop_preplan_cancel",
+                spec_id=f"spec-{spec_id}",
+                reason=reason,
+            )
+            await self.emit(
+                "speculative",
+                state="cancelled",
+                tier="desktop",
+                spec_id=f"spec-{spec_id}",
+                reason=reason,
+            )
+            return
+        await super()._on_speculative_cancelled(spec_id, tier, reason)
 
     async def clear_notices(self):
         for notice in list(self.tasks.jobs.values()):
@@ -137,6 +205,24 @@ class SkySession(LiveSession):
 
     async def _start_desktop(self, mode: str, goal: str) -> str:
         await self.cancel_desktop()
+        matched_spec_id = None
+        if self._spec_desktop is not None:
+            spec_id, spec_mode, _, spec_key = self._spec_desktop
+            self._spec_desktop = None
+            if spec_mode == mode and spec_key == compact(goal):
+                matched_spec_id = f"spec-{spec_id}"
+                await self.emit(
+                    "speculative",
+                    state="hit",
+                    tier="desktop",
+                    spec_id=matched_spec_id,
+                )
+            else:
+                await self.emit(
+                    "desktop_preplan_cancel",
+                    spec_id=f"spec-{spec_id}",
+                    reason="goal_mismatch",
+                )
         result = asyncio.get_running_loop().create_future()
 
         async def work(job):
@@ -147,9 +233,10 @@ class SkySession(LiveSession):
         self.desktop_mode = mode
         self.desktop_result = result
         self.desktop = self.tasks.start("desktop", goal, work)
-        await self.emit(
-            "desktop_start", task_id=self.desktop.id, mode=mode, text=goal
-        )
+        payload = {"task_id": self.desktop.id, "mode": mode, "text": goal}
+        if matched_spec_id is not None:
+            payload["spec_id"] = matched_spec_id
+        await self.emit("desktop_start", **payload)
         return "好，我来指引。" if mode == "guide" else "好，我来处理。"
 
     async def control(self, event):
@@ -189,6 +276,7 @@ class SkySession(LiveSession):
             and self.desktop
             and event.get("task_id") == self.desktop.id
         ):
+            await self.cancel_speculative(kind)
             await self.cancel_desktop()
         await super().control(event)
         if kind == "hangup":

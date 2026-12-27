@@ -19,6 +19,11 @@ class Timing:
     medium_p: float = 0.60
     low_p: float = 0.20
     take_p: float = 0.72
+    speculative_stable_ms: int = 180
+    speculative_cooldown_ms: int = 400
+    speculative_max_per_turn: int = 2
+    speculative_done_p: float = 0.45
+    speculative_min_chars: int = 4
 
 
 TIMING = Timing()
@@ -159,6 +164,77 @@ def reaction(name, overlap, interrupt_p):
     )
 
 
+# High-risk / irreversible intents must never enter speculative pre-dispatch and
+# always require full high-confidence endpoint completion (done_p >= quick_p).
+HIGH_RISK = re.compile(
+    r"(?:发微信|发消息|发邮件|发给|发送|群发|回复.{0,12}(?:消息|微信|邮件|企微|飞书|钉钉)|"
+    r"删除|删掉|移除|清空|卸载|格式化|粉碎|关机|重启电脑|"
+    r"付款|支付|转账|汇款|下单|购买|结账|买单|确认付款|提交订单|提交表单|发布|推送|"
+    r"rm\s+-[a-z]*rf|\b(?:delete|remove|send|pay|purchase|transfer|submit|publish|deploy|shutdown|reboot)\b)",
+    re.I,
+)
+WEAK_TRAILING = re.compile(
+    r"(?:的|把|将|给|在|从|到|和|跟|与|或|或者|还有|并且|而且|以及|顺便|然后|但是|因为|如果|那个|这个|"
+    r"会|能|可以|要|想|应该|怎么|为什么|是否|能不能|要不要|"
+    r"一下|一个|一条|一份|一张|一本|、|，|,|；|;|：|:|\.\.\.|…)$"
+)
+
+
+def is_high_risk(text: str) -> bool:
+    return bool(HIGH_RISK.search(text or ""))
+
+
+@dataclass(frozen=True)
+class SpeculativeDecision:
+    allow: bool
+    tier: str
+    reason: str
+
+
+def evaluate_speculative(
+    text: str,
+    *,
+    voiced: int,
+    overlap: bool,
+    spoken: str,
+    stable_ms: float,
+    since_last_ms: float,
+    attempts: int,
+    done_p: float | None = None,
+    is_desktop: bool = False,
+    tail_ready: bool = False,
+    high_risk_latched: bool = False,
+) -> SpeculativeDecision:
+    """Pure local (<5ms) gate for single-turn speculative pre-dispatch (Option A)."""
+    if high_risk_latched or is_high_risk(text):
+        return SpeculativeDecision(False, "high_risk", "命中高危动作，禁用抢跑")
+    tier = "desktop" if is_desktop else "readonly"
+    name = compact(text)
+    if not name or len(name) < TIMING.speculative_min_chars:
+        return SpeculativeDecision(False, tier, "有效字符不足")
+    if voiced < 4:
+        return SpeculativeDecision(False, tier, "声音过短")
+    if name in STOP:
+        return SpeculativeDecision(False, tier, "暂停指令不抢跑")
+    if reaction(name, overlap, None):
+        return SpeculativeDecision(False, tier, "附和或语气词不抢跑")
+    if is_echo(name, spoken):
+        return SpeculativeDecision(False, tier, "疑似回声不抢跑")
+    if unfinished(text) or WEAK_TRAILING.search(text.rstrip()):
+        return SpeculativeDecision(False, tier, "语义尚未完整")
+    if attempts >= TIMING.speculative_max_per_turn:
+        return SpeculativeDecision(False, tier, "已达单轮抢跑次数上限")
+    if attempts > 0 and since_last_ms < TIMING.speculative_cooldown_ms:
+        return SpeculativeDecision(False, tier, "抢跑冷却中")
+    if not tail_ready and stable_ms < TIMING.speculative_stable_ms:
+        return SpeculativeDecision(False, tier, "等待文字稳定窗口")
+    if done_p is not None:
+        min_p = TIMING.speculative_done_p if tail_ready else TIMING.low_p
+        if done_p < min_p:
+            return SpeculativeDecision(False, tier, "语调完成度不足")
+    return SpeculativeDecision(True, tier, "语义完整且稳定，允许后台抢跑")
+
+
 @dataclass(frozen=True)
 class Decision:
     action: str
@@ -166,7 +242,9 @@ class Decision:
     retry_at: int | None = None
 
 
-def decide(text, *, voiced, overlap, spoken, done_p, interrupt_p, first_p=None):
+def decide(
+    text, *, voiced, overlap, spoken, done_p, interrupt_p, first_p=None, high_risk=False
+):
     name = compact(text)
     if not name:
         return Decision("ignore", "没有识别到有效文字")
@@ -182,6 +260,7 @@ def decide(text, *, voiced, overlap, spoken, done_p, interrupt_p, first_p=None):
         return Decision("ignore", "疑似播放回声")
     if unfinished(text):
         return Decision("hold", "语句还没说完")
+    strict_high_risk = bool(high_risk or is_high_risk(text))
     if first_p is None:
         if done_p >= TIMING.quick_p:
             return Decision("answer", "说完概率高")
@@ -190,7 +269,11 @@ def decide(text, *, voiced, overlap, spoken, done_p, interrupt_p, first_p=None):
         retry = TIMING.medium if done_p >= TIMING.medium_p else TIMING.uncertain
         return Decision("review", "稍等后复判", retry)
     # Silence raises endpoint scores even for unfinished audio. Never promote by timer alone.
-    threshold = TIMING.medium_p if first_p >= TIMING.medium_p else TIMING.quick_p
+    threshold = (
+        TIMING.quick_p
+        if strict_high_risk
+        else (TIMING.medium_p if first_p >= TIMING.medium_p else TIMING.quick_p)
+    )
     if done_p >= threshold:
         return Decision("answer", "复判确认说完")
     return Decision("hold", "复判仍不确定")

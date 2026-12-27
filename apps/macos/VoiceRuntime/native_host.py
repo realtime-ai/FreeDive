@@ -46,6 +46,9 @@ class PipeOutput:
             "judge",
             "user",
             "hold",
+            "speculative",
+            "desktop_preplan",
+            "desktop_preplan_cancel",
             "desktop_start",
             "desktop_cancel",
             "line",
@@ -55,7 +58,19 @@ class PipeOutput:
             summary = {
                 k: v
                 for k, v in message.items()
-                if k in ("kind", "mode", "text", "action", "reason", "done_p", "asr_engine", "jev_engine")
+                if k in (
+                    "kind",
+                    "mode",
+                    "text",
+                    "action",
+                    "reason",
+                    "done_p",
+                    "state",
+                    "tier",
+                    "spec_id",
+                    "asr_engine",
+                    "jev_engine",
+                )
             }
             _log_voice(self.log_path, f"OUT {json.dumps(summary, ensure_ascii=False)}")
         print(json.dumps(message, ensure_ascii=False), flush=True)

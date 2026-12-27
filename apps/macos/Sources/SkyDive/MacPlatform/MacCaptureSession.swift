@@ -162,6 +162,10 @@ final class MacCaptureSession {
     }
 
     func currentExternalContext(locked: WindowDescriptor?, fallbackPID: pid_t, fallbackRect: CGRect) -> (pid: pid_t, appName: String, windowTitle: String, windowRect: CGRect, activeWindowFrame: CGRect?) {
+        Self.resolveExternalContext(locked: locked, fallbackPID: fallbackPID, fallbackRect: fallbackRect)
+    }
+
+    static func resolveExternalContext(locked: WindowDescriptor?, fallbackPID: pid_t, fallbackRect: CGRect) -> (pid: pid_t, appName: String, windowTitle: String, windowRect: CGRect, activeWindowFrame: CGRect?) {
         if let locked {
             return (locked.pid, locked.appName, locked.title, locked.frame, locked.frame)
         }

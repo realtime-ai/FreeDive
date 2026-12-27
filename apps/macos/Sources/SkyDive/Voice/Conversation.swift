@@ -35,6 +35,7 @@ final class Conversation: ObservableObject {
     @Published var listening = false
     @Published var caption = ""
     @Published var held = ""
+    @Published var speculativeStatus = ""
     @Published var history: [Entry] = []
     @Published var timing: [String: Double] = [:]
     @Published var reason = ""
@@ -346,6 +347,7 @@ final class Conversation: ObservableObject {
         listening = false
         held = ""
         caption = ""
+        speculativeStatus = ""
     }
 
     private func receive(_ message: Message) {
@@ -419,6 +421,21 @@ final class Conversation: ObservableObject {
             listening = true
             notice = nil
         case "partial": caption = text
+        case "speculative":
+            let st = message["state"] as? String ?? ""
+            let tier = message["tier"] as? String ?? ""
+            switch st {
+            case "started":
+                speculativeStatus = tier == "desktop" ? "后台预推理中" : "后台预热中"
+            case "blocked_high_risk":
+                speculativeStatus = "高危禁抢跑"
+            case "hit":
+                speculativeStatus = "抢跑命中"
+            case "cancelled":
+                speculativeStatus = ""
+            default:
+                break
+            }
         case "hold":
             held = text
             caption = text
@@ -429,11 +446,13 @@ final class Conversation: ObservableObject {
             listening = false
             held = ""
             caption = ""
+            speculativeStatus = ""
         case "resume":
             paused = false
             listening = false
             held = ""
             caption = ""
+            speculativeStatus = ""
         case "stop":
             turn = token
             cancelled = false
@@ -446,6 +465,7 @@ final class Conversation: ObservableObject {
         case "user":
             history.append(Entry(user: true, text: text))
             answering = message["answering"] as? Bool == true
+            speculativeStatus = ""
             timing = [:]
             merge(message["timing"])
             tailTime = timing["voice_frame"].flatMap { sentAt[Int($0)] }

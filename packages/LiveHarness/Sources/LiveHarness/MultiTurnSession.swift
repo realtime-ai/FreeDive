@@ -194,6 +194,11 @@ public struct MultiTurnSession: Equatable, Sendable {
         generation &+= 1
     }
 
+    /// Read-only preview of prior conversation context for speculative pre-planning.
+    public func priorContextPreview() -> String? {
+        buildPriorContext(isSteer: false, interruptedGoal: nil)
+    }
+
     private func buildPriorContext(isSteer: Bool, interruptedGoal: String?) -> String? {
         guard !turns.isEmpty else { return nil }
         let recent = turns.suffix(5)

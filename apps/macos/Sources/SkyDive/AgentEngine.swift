@@ -27,15 +27,389 @@ final class AgentEngine {
     private let memory: ComputerMemory
     private let ciContext = CIContext(options: [.cacheIntermediates: false])
     private let transport = PlannerTransport()
+    private let speculativeTransport = PlannerTransport()
+    private var speculativeCoordinator = SpeculativePrePlanCoordinator()
+    private var speculativeTask: Task<Void, Never>?
+    private var speculativeBaselineSamples: [UInt8]?
     private var activeSlowWorker: Task<Void, Never>?
 
     /// Immediately aborts all in-flight LLM network requests (streaming fast planner, structured
     /// DeepSeek fallback, and background slow reflection) without waiting for the current step
     /// to reach a cooperative cancellation check.
     func cancelInFlightLLM(reason: String = "task_stopped") {
+        cancelSpeculativePrePlan(specID: nil, reason: reason)
         activeSlowWorker?.cancel()
         activeSlowWorker = nil
         transport.cancel(reason: reason)
+    }
+
+    /// Option A speculative pre-planning: runs read-only capture + AX + Step 1 streaming LLM
+    /// in the background while the user finishes speaking. NEVER injects input, activates apps,
+    /// or mutates UI state.
+    func prepareSpeculativePlan(
+        specID: String,
+        goal: String,
+        apiKey: String?,
+        config: EngineConfig,
+        priorConversationContext: String? = nil,
+        startingThread: ContextThread? = nil
+    ) {
+        let beginResult = speculativeCoordinator.begin(
+            specID: specID,
+            goal: goal,
+            mode: config.policy.mode
+        )
+        guard case .accepted(let gen, _) = beginResult else { return }
+
+        speculativeTask?.cancel()
+        speculativeTask = nil
+        speculativeBaselineSamples = nil
+        speculativeTransport.cancel(reason: "superseded")
+        warmupConnections()
+
+        // 1. Trivial local OS commands pre-plan in 0ms without screen capture or LLM calls.
+        if config.policy.mode == .act, let localAction = LocalCommand.parse(goal) {
+            let snapshot = SpeculativePrePlanSnapshot(
+                specID: specID,
+                goal: goal,
+                mode: config.policy.mode,
+                targetAppName: "macOS",
+                targetWindowTitle: "",
+                screenHash: nil,
+                preparedAtMs: monotonicMs(),
+                payload: .localCommand(localAction)
+            )
+            _ = speculativeCoordinator.markReady(generation: gen, snapshot: snapshot)
+            return
+        }
+
+        // 2. Vision + AX pre-planning is strictly Act-mode read-only and requires permissions + API key.
+        guard config.policy.mode == .act,
+              CGPreflightScreenCaptureAccess(),
+              AXIsProcessTrusted(),
+              let apiKey, !apiKey.isEmpty else {
+            _ = speculativeCoordinator.cancel(specID: specID, reason: "prereq_missing")
+            return
+        }
+
+        let logger = RunLogger(fileURL: nil)
+        speculativeTask = Task { [weak self] in
+            guard let self else { return }
+            let prepStartMs = monotonicMs()
+            do {
+                try Task.checkCancellation()
+                let settings = config.capture
+                let target = try await WindowLocator.resolveCaptureTarget(
+                    scope: settings.captureScope,
+                    lastExternalPID: settings.lastExternalPID,
+                    goal: goal
+                )
+                try Task.checkCancellation()
+
+                let fullDisplay = settings.lockedWindowID == nil
+                let captureFrame = fullDisplay ? target.display.frame : target.descriptor.frame
+                let activeContext = MacCaptureSession.resolveExternalContext(
+                    locked: settings.lockedWindowID != nil ? target.descriptor : nil,
+                    fallbackPID: target.descriptor.pid,
+                    fallbackRect: captureFrame
+                )
+
+                // Read-only single screenshot (never opens a long-lived stream or touches overlay/focus).
+                let scConfig = SCStreamConfiguration()
+                let filter: SCContentFilter
+                if !fullDisplay, let window = target.window {
+                    scConfig.width = max(1, Int(window.frame.width))
+                    scConfig.height = max(1, Int(window.frame.height))
+                    scConfig.ignoreShadowsSingleWindow = true
+                    filter = SCContentFilter(desktopIndependentWindow: window)
+                } else {
+                    scConfig.width = max(1, Int(target.display.width))
+                    scConfig.height = max(1, Int(target.display.height))
+                    let excluded = target.selfApp.map { [$0] } ?? []
+                    filter = SCContentFilter(display: target.display, excludingApplications: excluded, exceptingWindows: [])
+                }
+                scConfig.pixelFormat = kCVPixelFormatType_32BGRA
+                scConfig.showsCursor = true
+                let cgImage = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: scConfig)
+                try Task.checkCancellation()
+
+                let samples = ScreenChangeStream.downsampleRGB(cgImage: cgImage)
+                let screenHash = ChangeGate.perceptualHash(samples)
+                let dummyFrame = CapturedFrame(
+                    image: cgImage,
+                    revision: 1,
+                    metrics: ChangeMetrics(changed: true, ratio: 1.0, maxDelta: 255, screenHash: screenHash),
+                    receivedMs: monotonicMs(),
+                    stats: CaptureStats()
+                )
+                let requestedRect: CGRect = {
+                    guard fullDisplay, let win = activeContext.activeWindowFrame else { return captureFrame }
+                    let displayBox = CropBox(x: captureFrame.origin.x, y: captureFrame.origin.y, width: captureFrame.width, height: captureFrame.height)
+                    let windowBox = CropBox(x: win.origin.x, y: win.origin.y, width: win.width, height: win.height)
+                    guard let crop = ActiveWindowCrop.compute(display: displayBox, window: windowBox) else {
+                        return captureFrame
+                    }
+                    return CGRect(x: crop.x, y: crop.y, width: crop.width, height: crop.height)
+                }()
+                let (decisionImage, decisionRect) = dummyFrame.cropped(to: requestedRect, displayRect: captureFrame)
+                let isCroppedWindow = fullDisplay && decisionRect != captureFrame
+                let encodeMaxWidth: CGFloat = isCroppedWindow ? 1024 : 1280
+                let encodeQuality: CGFloat = isCroppedWindow ? 0.62 : 0.66
+
+                let axSnapshot = try await AccessibilityReader.readForDecision(
+                    pid: activeContext.pid,
+                    fallbackRect: decisionRect,
+                    query: goal
+                )
+                try Task.checkCancellation()
+
+                let evidence = axSnapshot.evidenceForCapturedFrame
+                let screenshotDecision = ScreenshotPolicy.evaluate(ScreenshotDecisionInput(
+                    stepIndex: 1,
+                    goal: goal,
+                    mode: config.policy.mode,
+                    appName: activeContext.appName,
+                    previousAppName: nil,
+                    windowTitle: activeContext.windowTitle,
+                    previousWindowTitle: nil,
+                    screenHash: screenHash,
+                    lastSentScreenshotHash: nil,
+                    lastAction: nil,
+                    lastShellOutput: nil,
+                    lastTypedText: nil,
+                    focusedField: axSnapshot.focusedField,
+                    hadErrorOrBrake: false,
+                    modelRequestedScreenshot: false,
+                    permissionDialogVisible: false,
+                    hasControlEvidence: evidence.hasControls
+                ))
+                let jpegData: Data
+                var markedIDs: [Int] = []
+                if screenshotDecision.shouldAttachImage {
+                    let marksEnabled = ProcessInfo.processInfo.environment["SKYDIVE_SCREEN_MARKS"] != "0"
+                    if marksEnabled,
+                       let marked = ScreenMarks.render(
+                        decisionImage,
+                        snapshot: axSnapshot,
+                        maxWidth: encodeMaxWidth,
+                        quality: encodeQuality,
+                        lastMissedClick: nil
+                       ) {
+                        jpegData = marked.jpeg
+                        markedIDs = marked.marks.map(\.id)
+                    } else {
+                        jpegData = try CapturedFrame.encodeJPEG(
+                            image: decisionImage,
+                            context: self.ciContext,
+                            maxWidth: encodeMaxWidth,
+                            quality: encodeQuality
+                        )
+                    }
+                } else {
+                    jpegData = Data()
+                }
+
+                let recalledText: String? = {
+                    guard config.policy.useComputerMemory else { return nil }
+                    let formatted = ComputerMemory.formatForPrompt(self.memory.recall(query: goal, limit: 5))
+                    return formatted.isEmpty ? nil : formatted
+                }()
+                let inventory = await WindowLocator.displayInventory(currentDisplayID: target.display.displayID)
+                let stepInput = StepInput(
+                    goal: goal,
+                    mode: config.policy.mode,
+                    appName: activeContext.appName,
+                    windowTitle: activeContext.windowTitle,
+                    elements: axSnapshot.elements.map(\.model),
+                    history: [],
+                    plan: nil,
+                    reflectionHint: nil,
+                    memoryContext: recalledText,
+                    focusedField: axSnapshot.focusedField,
+                    isCroppedWindow: isCroppedWindow,
+                    displayInventory: inventory.text.isEmpty ? nil : inventory.text,
+                    jpeg: jpegData,
+                    markedIDs: markedIDs
+                )
+                var preThread = startingThread ?? ContextThread(contextWindow: 128_000)
+                preThread.appendInstruction(StreamedPlanner.formatGoalInstruction(
+                    goal: stepInput.goal,
+                    mode: stepInput.mode,
+                    memoryContext: stepInput.memoryContext,
+                    priorConversationContext: priorConversationContext
+                ))
+                StreamedPlanner.appendStepObservation(
+                    to: &preThread,
+                    input: stepInput,
+                    stepIndex: 1,
+                    lastOutcome: nil,
+                    priorConversationContext: priorConversationContext,
+                    screenshotDecision: screenshotDecision,
+                    verificationReceipt: nil
+                )
+                let (streamBody, _) = try StreamedPlanner.buildStreamPayload(thread: &preThread, allowRethink: false)
+                let streamReq = StreamedPlanner.makeStreamRequest(body: streamBody, apiKey: apiKey)
+                let (bytes, response) = try await self.speculativeTransport.session.bytes(for: streamReq)
+                guard (response as? HTTPURLResponse)?.statusCode == 200 else {
+                    _ = self.speculativeCoordinator.cancel(specID: specID, reason: "http_error")
+                    return
+                }
+
+                var lineBuffer = StreamedPlanner.LineBuffer()
+                var shellAcc: StreamedPlanner.ShellAccumulator?
+                var collectedRawLines: [String] = []
+                var collectedActions: [AgentAction] = []
+                var totalTokens = 0
+                var done = false
+
+                func collectLine(_ raw: String) -> Bool {
+                    if var acc = shellAcc {
+                        switch acc.append(line: raw) {
+                        case .consumed:
+                            shellAcc = acc
+                            return false
+                        case .finished(let command):
+                            shellAcc = nil
+                            guard !command.isEmpty, command.count <= 8000 else { return false }
+                            collectedRawLines.append("shell \(command)")
+                            collectedActions.append(.runShell(command: command))
+                            return true
+                        }
+                    }
+                    if collectedActions.isEmpty, let acc = StreamedPlanner.ShellAccumulator.tryStart(line: raw) {
+                        shellAcc = acc
+                        return false
+                    }
+                    guard let directive = StreamedPlanner.parseLine(raw, allowRethink: false) else {
+                        return false
+                    }
+                    switch directive {
+                    case .rethink, .ignore, .requestScreenshot:
+                        return true
+                    case .action(let parsed, let endsStep):
+                        let filled = parsed.filledLabel { axSnapshot.element(id: $0)?.model.title }
+                        collectedRawLines.append(raw.trimmingCharacters(in: .whitespacesAndNewlines))
+                        collectedActions.append(filled)
+                        return filled.isTerminal || endsStep || collectedActions.count >= StreamedPlanner.callsPerStep
+                    }
+                }
+
+                for try await sseLine in bytes.lines {
+                    try Task.checkCancellation()
+                    switch StreamedPlanner.parseSSELine(sseLine) {
+                    case .delta(let chunk):
+                        for completeLine in lineBuffer.push(chunk) {
+                            if collectLine(completeLine) {
+                                done = true
+                                break
+                            }
+                        }
+                    case .usage(let pt, let ct):
+                        totalTokens = pt + ct
+                    case .done:
+                        if let trailing = lineBuffer.flush() {
+                            _ = collectLine(trailing)
+                        }
+                        if let acc = shellAcc {
+                            let cmd = acc.finish()
+                            if !cmd.isEmpty && cmd.count <= 8000 {
+                                collectedRawLines.append("shell \(cmd)")
+                                collectedActions.append(.runShell(command: cmd))
+                            }
+                        }
+                        done = true
+                    case .ignore:
+                        break
+                    }
+                    if done { break }
+                }
+                if !done {
+                    if let trailing = lineBuffer.flush() {
+                        _ = collectLine(trailing)
+                    }
+                }
+                try Task.checkCancellation()
+
+                let latencyMs = Int(monotonicMs() - prepStartMs)
+                let snapshot = SpeculativePrePlanSnapshot(
+                    specID: specID,
+                    goal: goal,
+                    mode: config.policy.mode,
+                    targetAppName: activeContext.appName,
+                    targetWindowTitle: activeContext.windowTitle,
+                    screenHash: screenHash,
+                    preparedAtMs: monotonicMs(),
+                    payload: .streamedLines(
+                        rawLines: collectedRawLines,
+                        parsedActions: collectedActions,
+                        tokens: totalTokens,
+                        latencyMs: latencyMs
+                    )
+                )
+                if self.speculativeCoordinator.markReady(generation: gen, snapshot: snapshot) {
+                    self.speculativeBaselineSamples = samples
+                    logger.log("SPECULATIVE_PREPLAN_READY specID=\(specID) actions=\(collectedActions.count) latencyMs=\(latencyMs)")
+                }
+            } catch {
+                _ = self.speculativeCoordinator.cancel(specID: specID, reason: "prep_failed")
+            }
+        }
+    }
+
+    func cancelSpeculativePrePlan(specID: String?, reason: String = "cancelled") {
+        guard speculativeCoordinator.cancel(specID: specID, reason: reason) != nil else { return }
+        speculativeTask?.cancel()
+        speculativeTask = nil
+        speculativeBaselineSamples = nil
+        speculativeTransport.cancel(reason: reason)
+    }
+
+    private func consumeSpeculativePrePlan(
+        specID: String?,
+        goal: String,
+        mode: AgentMode,
+        currentAppName: String?,
+        currentWindowTitle: String?,
+        liveImage: CGImage?,
+        changeRatioThreshold: Double
+    ) async -> SpeculativePrePlanCoordinator.ConsumeResult {
+        if speculativeCoordinator.isPreparing(specID: specID, goal: goal, mode: mode),
+           let task = speculativeTask {
+            // Await the already in-flight pre-plan instead of discarding half-finished LLM inference.
+            await task.value
+        }
+        guard case .ready(let candidate) = speculativeCoordinator.status else {
+            return .miss(reason: "not_ready")
+        }
+        // Check subtle screen drift via ChangeGate (tolerates blinking cursors / menu clock ticks < 2.5%).
+        var effectiveLiveHash: UInt64? = candidate.screenHash
+        if let expectedSamples = speculativeBaselineSamples, let liveImage {
+            let liveSamples = ScreenChangeStream.downsampleRGB(cgImage: liveImage)
+            if expectedSamples.count == liveSamples.count, !expectedSamples.isEmpty {
+                var gate = ChangeGate(pixelDeltaThreshold: 28, changedRatioThreshold: changeRatioThreshold)
+                _ = gate.evaluate(expectedSamples)
+                let diff = gate.evaluate(liveSamples)
+                if diff.changed {
+                    effectiveLiveHash = diff.screenHash == candidate.screenHash ? (diff.screenHash ^ 1) : diff.screenHash
+                }
+            }
+        }
+        if let currentWindowTitle, !currentWindowTitle.isEmpty,
+           !candidate.targetWindowTitle.isEmpty,
+           currentWindowTitle != candidate.targetWindowTitle {
+            _ = speculativeCoordinator.cancel(specID: candidate.specID, reason: "window_title_drifted")
+            speculativeBaselineSamples = nil
+            return .miss(reason: "window_title_drifted")
+        }
+        speculativeBaselineSamples = nil
+        return speculativeCoordinator.consumeIfValid(
+            specID: specID,
+            goal: goal,
+            mode: mode,
+            currentAppName: currentAppName,
+            currentScreenHash: effectiveLiveHash,
+            nowMs: monotonicMs()
+        )
     }
 
     init(overlay: ScreenOverlay, takeover: TakeoverMonitor, memory: ComputerMemory) {
@@ -58,6 +432,7 @@ final class AgentEngine {
         config: EngineConfig,
         priorConversationContext: String? = nil,
         initialContextThread: ContextThread? = nil,
+        specID: String? = nil,
         onContextThreadUpdate: (@MainActor (ContextThread) -> Void)? = nil,
         logger: RunLogger = RunLogger(),
         emit: @escaping @MainActor (TaskEvent) -> Void,
@@ -87,6 +462,18 @@ final class AgentEngine {
         }
         // 1. Instant local zero-latency shortcut for trivial single-step OS commands in Act mode.
         if policy.mode == .act, let localAction = LocalCommand.parse(goal) {
+            if case .hit(let snap) = speculativeCoordinator.consumeIfValid(
+                specID: specID,
+                goal: goal,
+                mode: policy.mode,
+                currentAppName: "macOS",
+                currentScreenHash: nil,
+                nowMs: monotonicMs()
+            ) {
+                logger.log("SPECULATIVE_PREPLAN_HIT type=local specID=\(snap.specID)")
+            } else {
+                cancelSpeculativePrePlan(specID: nil, reason: "local_shortcut")
+            }
             emit(.thinking(.local, "本地快捷执行：\(localAction.shortDescription)"))
             let emptySnap = AccessibilitySnapshot(windowRect: .zero, elements: [])
             try await waitForSpeech()
@@ -877,25 +1264,52 @@ final class AgentEngine {
                     let payloadMs = Int(monotonicMs() - payloadStartMs)
                     logger.log("STEP \(stepIndex) CONTEXT tokens=\(pruneReport.tokensAfter) pruned=\(pruneReport.prunedCount) shots=\(pruneReport.activeScreenshots) states=\(pruneReport.activeStates)")
                     do {
+                        var prePlannedStep: (rawLines: [String], tokens: Int)?
+                        if stepIndex == 1 {
+                            switch await consumeSpeculativePrePlan(
+                                specID: specID,
+                                goal: goal,
+                                mode: policy.mode,
+                                currentAppName: activeContext.appName,
+                                currentWindowTitle: activeContext.windowTitle,
+                                liveImage: frame.image,
+                                changeRatioThreshold: settings.changeRatioThreshold
+                            ) {
+                            case .hit(let snap):
+                                if case .streamedLines(let rawLines, _, let tokens, let prepLatencyMs) = snap.payload {
+                                    prePlannedStep = (rawLines, tokens)
+                                    logger.log("STEP 1 SPECULATIVE_PREPLAN_HIT specID=\(snap.specID) lines=\(rawLines.count) savedMs=\(prepLatencyMs)")
+                                }
+                            case .miss(let missReason):
+                                if let specID, !specID.isEmpty {
+                                    logger.log("STEP 1 SPECULATIVE_PREPLAN_MISS specID=\(specID) reason=\(missReason)")
+                                }
+                            }
+                        }
+
                         var streamBytes: URLSession.AsyncBytes?
                         var statusCode = 0
-                        while true {
-                            let streamReq = StreamedPlanner.makeStreamRequest(body: streamBody, apiKey: apiKey)
-                            let (bytes, response) = try await transport.session.bytes(for: streamReq)
-                            transport.recordActivity()
-                            statusCode = (response as? HTTPURLResponse)?.statusCode ?? 0
-                            if statusCode == 413, let dropped = contextThread.shrinkOn413(status: 413) {
-                                logger.log("STEP \(stepIndex) HTTP_413_SHRINK dropped=\(dropped) shots=\(contextThread.activeScreenshotCount)")
-                                streamBody = try StreamedPlanner.buildStreamPayload(
-                                    projectedFrom: contextThread,
-                                    allowRethink: false
-                                )
-                                continue
+                        if prePlannedStep != nil {
+                            statusCode = 200
+                        } else {
+                            while true {
+                                let streamReq = StreamedPlanner.makeStreamRequest(body: streamBody, apiKey: apiKey)
+                                let (bytes, response) = try await transport.session.bytes(for: streamReq)
+                                transport.recordActivity()
+                                statusCode = (response as? HTTPURLResponse)?.statusCode ?? 0
+                                if statusCode == 413, let dropped = contextThread.shrinkOn413(status: 413) {
+                                    logger.log("STEP \(stepIndex) HTTP_413_SHRINK dropped=\(dropped) shots=\(contextThread.activeScreenshotCount)")
+                                    streamBody = try StreamedPlanner.buildStreamPayload(
+                                        projectedFrom: contextThread,
+                                        allowRethink: false
+                                    )
+                                    continue
+                                }
+                                streamBytes = bytes
+                                break
                             }
-                            streamBytes = bytes
-                            break
                         }
-                        if statusCode == 200, let bytes = streamBytes {
+                        if statusCode == 200, (prePlannedStep != nil || streamBytes != nil) {
                             var lineBuffer = StreamedPlanner.LineBuffer()
                             var executedActions: [AgentAction] = []
                             var executedSummaries: [String] = []
@@ -1318,38 +1732,55 @@ final class AgentEngine {
                             var pendingStreamError: Error?
                             var doneReading = false
                             do {
-                                for try await sseLine in bytes.lines {
-                                    try Task.checkCancellation()
-                                    if let takeoverReason { throw UserInterruption(takeoverReason) }
-                                    if takeover.yieldGeneration != stepYieldGen || takeover.isYielding {
-                                        throw HumanYielded(reason: takeover.lastYieldReason ?? "人工操作", generation: takeover.yieldGeneration)
-                                    }
-                                    switch StreamedPlanner.parseSSELine(sseLine) {
-                                    case .delta(let chunk):
-                                        for completeLine in lineBuffer.push(chunk) {
-                                            if try await feedStreamLine(completeLine) {
-                                                doneReading = true
-                                                break
-                                            }
+                                if let prePlannedStep {
+                                    streamTokens = prePlannedStep.tokens
+                                    for rawLine in prePlannedStep.rawLines {
+                                        try Task.checkCancellation()
+                                        if let takeoverReason { throw UserInterruption(takeoverReason) }
+                                        if takeover.yieldGeneration != stepYieldGen || takeover.isYielding {
+                                            throw HumanYielded(reason: takeover.lastYieldReason ?? "人工操作", generation: takeover.yieldGeneration)
                                         }
-                                    case .usage(let pt, let ct):
-                                        streamTokens = pt + ct
-                                    case .done:
+                                        if try await feedStreamLine(rawLine) {
+                                            doneReading = true
+                                            break
+                                        }
+                                    }
+                                    try await flushPendingShell()
+                                    doneReading = true
+                                } else if let bytes = streamBytes {
+                                    for try await sseLine in bytes.lines {
+                                        try Task.checkCancellation()
+                                        if let takeoverReason { throw UserInterruption(takeoverReason) }
+                                        if takeover.yieldGeneration != stepYieldGen || takeover.isYielding {
+                                            throw HumanYielded(reason: takeover.lastYieldReason ?? "人工操作", generation: takeover.yieldGeneration)
+                                        }
+                                        switch StreamedPlanner.parseSSELine(sseLine) {
+                                        case .delta(let chunk):
+                                            for completeLine in lineBuffer.push(chunk) {
+                                                if try await feedStreamLine(completeLine) {
+                                                    doneReading = true
+                                                    break
+                                                }
+                                            }
+                                        case .usage(let pt, let ct):
+                                            streamTokens = pt + ct
+                                        case .done:
+                                            if let trailing = lineBuffer.flush() {
+                                                _ = try await feedStreamLine(trailing)
+                                            }
+                                            try await flushPendingShell()
+                                            doneReading = true
+                                        case .ignore:
+                                            break
+                                        }
+                                        if doneReading { break }
+                                    }
+                                    if !doneReading {
                                         if let trailing = lineBuffer.flush() {
                                             _ = try await feedStreamLine(trailing)
                                         }
                                         try await flushPendingShell()
-                                        doneReading = true
-                                    case .ignore:
-                                        break
                                     }
-                                    if doneReading { break }
-                                }
-                                if !doneReading {
-                                    if let trailing = lineBuffer.flush() {
-                                        _ = try await feedStreamLine(trailing)
-                                    }
-                                    try await flushPendingShell()
                                 }
                             } catch let stale as TargetGeometry.Stale {
                                 overlay.clearTarget()

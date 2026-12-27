@@ -98,20 +98,55 @@ final class SkyDiveSession: ObservableObject {
     func voiceFloor(_ occupied: Bool) { engine.voiceOccupied = occupied }
     func warmupNetwork() { engine.warmupConnections() }
     func waitForPreviousRun() async { await activeTask?.value }
-    func submitVoice(_ goal: String, guide: Bool) {
+    func prepareVoicePrePlan(specID: String, goal: String, guide: Bool) {
+        let trimmed = goal.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !isWorking, !SpeculativeRiskClassifier.isHighRiskGoal(trimmed) else { return }
+        let targetMode: AgentMode = guide ? .guide : .act
+        let config = EngineConfig(
+            policy: TaskPolicy(
+                mode: targetMode,
+                decisionMode: decisionMode,
+                reflectMode: reflectMode,
+                useComputerMemory: useComputerMemory,
+                maxSteps: maxSteps
+            ),
+            capture: MacCaptureSettings(
+                changeRatioThreshold: max(0.005, changeThresholdPercent / 100.0),
+                captureScope: captureScope,
+                lastExternalPID: lastExternalPID
+            )
+        )
+        let priorContext = conversation.turns.isEmpty ? nil : conversation.priorContextPreview()
+        let startingThread = conversationTurns.isEmpty ? ContextThread(contextWindow: 128_000) : sharedContextThread
+        engine.prepareSpeculativePlan(
+            specID: specID,
+            goal: trimmed,
+            apiKey: ModelCredentials.apiKey,
+            config: config,
+            priorConversationContext: priorContext,
+            startingThread: startingThread
+        )
+    }
+
+    func cancelVoicePrePlan(specID: String?, reason: String) {
+        engine.cancelSpeculativePrePlan(specID: specID, reason: reason)
+    }
+
+    func submitVoice(_ goal: String, guide: Bool, specID: String? = nil) {
         let trimmed = goal.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         if LocalCommand.isStop(trimmed) {
+            engine.cancelSpeculativePrePlan(specID: nil, reason: "voice_stop")
             stop(reason: "已根据语音指令停止")
             return
         }
         compact = false
         mode = guide ? .guide : .act
         if isWorking {
-            submitGoal(trimmed, keepConversation: true)
+            submitGoal(trimmed, keepConversation: true, specID: specID)
         } else {
             promptText = trimmed
-            submitGoal(trimmed, keepConversation: !conversationTurns.isEmpty)
+            submitGoal(trimmed, keepConversation: !conversationTurns.isEmpty, specID: specID)
         }
     }
 
@@ -726,7 +761,10 @@ final class SkyDiveSession: ObservableObject {
         submitGoal(resumePrompt, keepConversation: true)
     }
 
-    private func submitGoal(_ trimmed: String, keepConversation: Bool) {
+    private func submitGoal(_ trimmed: String, keepConversation: Bool, specID: String? = nil) {
+        if specID == nil {
+            engine.cancelSpeculativePrePlan(specID: nil, reason: "manual_submit")
+        }
         let wasWorking = isWorking
         let previousTask = activeTask
         let previousActions = state.history.map(\.summary)
@@ -830,6 +868,7 @@ final class SkyDiveSession: ObservableObject {
                     config: config,
                     priorConversationContext: plan.priorContextForModel,
                     initialContextThread: startingThread,
+                    specID: specID,
                     onContextThreadUpdate: { [weak self] updated in
                         guard let self, self.activeTaskGeneration == runGen || self.conversation.turns.contains(where: { $0.generation == runGen }) else { return }
                         self.sharedContextThread = updated
@@ -920,6 +959,7 @@ final class SkyDiveSession: ObservableObject {
     }
 
     func stop(reason: String = "已停止后续操作，已完成的步骤会保留", expandPanel: Bool = false) {
+        engine.cancelSpeculativePrePlan(specID: nil, reason: reason)
         engine.cancelInFlightLLM(reason: reason)
         resolvePendingContinuationsOnStop()
         let actions = state.history.map(\.summary)

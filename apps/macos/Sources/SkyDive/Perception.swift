@@ -393,6 +393,52 @@ final class ScreenChangeStream: NSObject, SCStreamOutput, SCStreamDelegate, @unc
         }
         return samples
     }
+
+    /// Downsamples a CGImage with the exact same 80x45 BGRA sampling grid as `downsampleRGB(buffer:)`
+    /// so `ChangeGate` can compare read-only `SCScreenshotManager` pre-plan frames against live stream frames.
+    static func downsampleRGB(cgImage: CGImage) -> [UInt8] {
+        let width = cgImage.width
+        let height = cgImage.height
+        guard width > 0, height > 0 else { return [] }
+        let bytesPerRow = width * 4
+        var buffer = [UInt8](repeating: 0, count: bytesPerRow * height)
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
+        let drawn = buffer.withUnsafeMutableBytes { ptr -> Bool in
+            guard let base = ptr.baseAddress,
+                  let ctx = CGContext(
+                    data: base,
+                    width: width,
+                    height: height,
+                    bitsPerComponent: 8,
+                    bytesPerRow: bytesPerRow,
+                    space: colorSpace,
+                    bitmapInfo: bitmapInfo
+                  ) else { return false }
+            ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
+            return true
+        }
+        guard drawn else { return [] }
+
+        let stepX = max(4, width / 80)
+        let stepY = max(4, height / 45)
+        var samples = [UInt8]()
+        samples.reserveCapacity(((width / stepX) + 1) * ((height / stepY) + 1) * 3)
+        var y = stepY / 2
+        while y < height {
+            let rowStart = y * bytesPerRow
+            var x = stepX / 2
+            while x < width {
+                let offset = rowStart + x * 4
+                samples.append(buffer[offset])     // B
+                samples.append(buffer[offset + 1]) // G
+                samples.append(buffer[offset + 2]) // R
+                x += stepX
+            }
+            y += stepY
+        }
+        return samples
+    }
 }
 
 enum WindowLocator {
