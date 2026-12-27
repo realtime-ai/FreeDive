@@ -3,8 +3,15 @@
 import asyncio
 import os
 import re
-from duplex_voice.controller import SOCIAL
-from duplex_voice.policy import is_high_risk
+from duplex_voice.controller import ACK_ONLY, SOCIAL
+from duplex_voice.policy import (
+    ACK,
+    FILLER,
+    GO_ON,
+    is_desktop_stop,
+    is_explicit_desktop_stop,
+    is_high_risk,
+)
 from live_session import (
     LiveSession,
     PAUSE,
@@ -31,7 +38,7 @@ ACTION = re.compile(
     r"打开|启动|开启|关闭|关掉|退出|切换到|切到|切换|修改|更改|设置|调整|"
     r"点击|单击|双击|右键|滚动|向[上下左右]滚|输入|按下|按一下|"
     r"在.{1,20}(?:打开|启动|点击|输入|查找|搜索|画|写|新建|创建|发|看|查|下载|保存|整理|修改|设置)|"
-    r"返回上一页|关闭窗口|选中|截屏|截图|"
+    r"返回上一页|回到主页|返回主页|关闭窗口|选中|截屏|截图|撤回|点赞|点个赞|"
     r"画一|画个|新建|查看(?:系统|存储|磁盘|空间|设置|日历|邮件|备忘录|下载|文件|桌面)|"
     r"连接蓝牙|断开蓝牙|调[大小](?:音量|亮度)|"
     r"给.{1,16}(?:发|发送|回|回复)(?:消息|微信|邮件|企微|飞书|钉钉|文件)|"
@@ -76,12 +83,25 @@ def _is_social(name: str) -> bool:
     return any(re.fullmatch(pattern, name) for pattern in SOCIAL.values())
 
 
+def _is_non_task_utterance(name: str) -> bool:
+    return (
+        _is_social(name)
+        or name in ACK
+        or name in GO_ON
+        or bool(FILLER.fullmatch(name))
+        or bool(ACK_ONLY.fullmatch(name))
+    )
+
+
 def intent(text, active, *, direct=False, default_mode="execute"):
     name = compact(text)
-    if name in STOP_TASK and (
-        active
-        or name
-        in {"停止操作", "停止执行", "停止任务", "取消任务", "取消操作", "停止桌面任务"}
+    if is_desktop_stop(text, active=active) or (
+        name in STOP_TASK
+        and (
+            active
+            or name
+            in {"停止操作", "停止执行", "停止任务", "取消任务", "取消操作", "停止桌面任务"}
+        )
     ):
         return "cancel", ""
     if active:
@@ -101,9 +121,9 @@ def intent(text, active, *, direct=False, default_mode="execute"):
         return "execute", text.strip()
     if (
         direct
-        and not active
         and name
-        and not _is_social(name)
+        and len(name) >= 2
+        and not _is_non_task_utterance(name)
     ):
         mode = "guide" if default_mode == "guide" else "execute"
         return mode, text.strip()
@@ -116,10 +136,16 @@ class SkySession(LiveSession):
     desktop_mode = "execute"
     voice_target = "console"
     panel_mode = "execute"
+    panel_desktop_busy = False
     progress = ""
     confirming = False
     guiding = False
     _spec_desktop = None
+    _urgent_stopped_desktop = False
+
+    @property
+    def desktop_active(self) -> bool:
+        return self.desktop is not None or self.panel_desktop_busy
 
     def speculative_is_desktop(self, text: str) -> bool:
         if self.desktop is not None or self.confirming:
@@ -204,6 +230,7 @@ class SkySession(LiveSession):
             await self.emit("desktop_cancel", task_id=job.id)
 
     async def _start_desktop(self, mode: str, goal: str) -> str:
+        self._urgent_stopped_desktop = False
         await self.cancel_desktop()
         matched_spec_id = None
         if self._spec_desktop is not None:
@@ -241,6 +268,9 @@ class SkySession(LiveSession):
 
     async def control(self, event):
         kind = event.get("kind")
+        if kind == "desktop_state":
+            self.panel_desktop_busy = bool(event.get("active"))
+            return
         if kind == "set_voice_target":
             target = event.get("target")
             if target in ("panel", "console"):
@@ -276,14 +306,42 @@ class SkySession(LiveSession):
             and self.desktop
             and event.get("task_id") == self.desktop.id
         ):
+            self._urgent_stopped_desktop = False
+            if kind == "hangup":
+                self.panel_desktop_busy = False
             await self.cancel_speculative(kind)
             await self.cancel_desktop()
         await super().control(event)
         if kind == "hangup":
             await self.emit("hangup_ack")
 
+    async def _urgent_stop_desktop(self):
+        self._urgent_stopped_desktop = True
+        await self.cancel_speculative("urgent_desktop_stop")
+        if self.desktop is not None:
+            await self.cancel_desktop()
+        elif self.panel_desktop_busy:
+            self.panel_desktop_busy = False
+            await self.emit("desktop_stop", task_id="panel")
+
+    async def _observe_speculative_caption(
+        self, caption: str, *, tail_ready: bool = False, done_p: float | None = None
+    ):
+        if self.desktop_active and is_explicit_desktop_stop(caption):
+            await self._urgent_stop_desktop()
+            return
+        await super()._observe_speculative_caption(
+            caption, tail_ready=tail_ready, done_p=done_p
+        )
+
     async def voice_control(self, text):
-        if self.desktop and compact(text) in STOP_TASK:
+        if is_desktop_stop(text, active=self.desktop_active):
+            await self.cancel_speculative("desktop_stop")
+            self.reset_input()
+            await self.respond(text)
+            return True
+        if self.desktop_active and compact(text) in STOP_TASK:
+            await self.cancel_speculative("desktop_stop")
             self.reset_input()
             await self.respond(text)
             return True
@@ -291,6 +349,14 @@ class SkySession(LiveSession):
 
     async def route(self, messages, metrics):
         reply = await super().route(messages, metrics)
+        if reply == "#STOP":
+            if self.desktop:
+                await self.cancel_desktop()
+                self._urgent_stopped_desktop = False
+                return "已停止桌面任务。"
+            self.panel_desktop_busy = False
+            await self.emit("desktop_stop", task_id="panel")
+            return "已请求停止操作。"
         if reply in ("#DESKTOP", "#GUIDE"):
             mode = "guide" if reply == "#GUIDE" else "execute"
             goal = messages[-1]["content"].strip()
@@ -301,7 +367,7 @@ class SkySession(LiveSession):
     async def respond(self, text, *, timing=None, origin=None, local_line=None):
         action, goal = intent(
             text,
-            self.desktop is not None,
+            self.desktop_active,
             direct=(self.voice_target == "panel"),
             default_mode=self.panel_mode,
         )
@@ -319,7 +385,7 @@ class SkySession(LiveSession):
             action = "confirm"
         if (
             not action
-            and self.desktop
+            and self.desktop_active
             and CANCEL.search(compact(text))
             and not TOOL_CHANGE.search(compact(text))
         ):
@@ -330,32 +396,44 @@ class SkySession(LiveSession):
         if not action and os.getenv("SKYDIVE_CHECK"):
             local_line = "未识别测试指令。"
         if not action:
+            self._urgent_stopped_desktop = False
             return await super().respond(
                 text, timing=timing, origin=origin, local_line=local_line
             )
         if action == "cancel":
             if self.desktop:
                 await self.cancel_desktop()
+                self._urgent_stopped_desktop = False
+                answer = "已停止桌面任务。"
+            elif self._urgent_stopped_desktop:
+                self._urgent_stopped_desktop = False
                 answer = "已停止桌面任务。"
             else:
+                self.panel_desktop_busy = False
                 await self.emit("desktop_stop", task_id="panel")
                 answer = "已请求停止操作。"
         elif action == "status":
-            answer = self.progress
+            self._urgent_stopped_desktop = False
+            answer = self.progress or "当前没有桌面任务进度。"
         elif action == "confirm":
+            self._urgent_stopped_desktop = False
             answer = "请在悬浮面板上手动确认。"
         elif action == "advance":
-            if self.guiding:
+            self._urgent_stopped_desktop = False
+            if self.guiding and self.desktop:
                 await self.emit("desktop_next", task_id=self.desktop.id)
                 answer = "好，继续指引。"
             else:
                 answer = "当前没有等待推进的指引。"
         elif not goal:
+            self._urgent_stopped_desktop = False
             answer = "请告诉我具体要做什么。"
         else:
-            if action == "revise":
+            if action == "revise" and self.desktop:
                 goal = self.desktop.title + "。用户更正：" + goal
                 action = self.desktop_mode
+            elif action == "revise":
+                action = self.panel_mode
             answer = await self._start_desktop(action, goal)
         # Bypass LiveSession's generic cancel/pause routing for desktop commands.
         self.paused = False

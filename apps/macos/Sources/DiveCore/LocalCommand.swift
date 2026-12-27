@@ -45,10 +45,51 @@ public enum LocalCommand {
     }
 
     public static func isStop(_ raw: String) -> Bool {
-        let compact = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let stripped = raw
             .lowercased()
-            .replacingOccurrences(of: " ", with: "")
-        return ["停止", "停止操作", "取消", "停", "stop"].contains(compact)
+            .filter { !$0.isWhitespace && !$0.isPunctuation }
+        guard !stripped.isEmpty else { return false }
+
+        let directStops: Set<String> = [
+            "停止", "停止操作", "停止任务", "停止执行", "停止桌面任务",
+            "取消", "取消操作", "取消任务", "终止任务", "中止任务",
+            "停", "停下", "停一下", "先停", "先停止", "先停一下",
+            "停掉任务", "停掉操作", "暂停操作", "别操作", "别操作了",
+            "不要操作", "不要操作了", "stop", "cancel",
+        ]
+        if directStops.contains(stripped) { return true }
+
+        let leadPrefixes = [
+            "呃", "嗯", "啊", "哦", "噢", "哎", "诶", "喂",
+            "那个", "这个", "好吧", "好了", "好", "那",
+            "麻烦你", "请", "帮我", "给我", "替我",
+            "先", "赶紧", "赶快", "马上", "立刻", "立即", "现在", "快点", "快",
+        ]
+        let tailSuffixes = ["一下子", "一下", "吧", "了", "啊", "呀", "哦", "哈", "啦", "呢", "掉"]
+
+        var core = stripped
+        var changed = true
+        while changed && !core.isEmpty {
+            changed = false
+            for prefix in leadPrefixes where core.hasPrefix(prefix) && core.count > prefix.count {
+                core = String(core.dropFirst(prefix.count))
+                changed = true
+                break
+            }
+            for suffix in tailSuffixes where core.hasSuffix(suffix) && core.count > suffix.count {
+                core = String(core.dropLast(suffix.count))
+                changed = true
+                break
+            }
+        }
+        if directStops.contains(core) { return true }
+
+        let explicitObjectFirst: Set<String> = [
+            "把任务停", "把当前任务停", "把任务取消", "把当前任务取消",
+            "把操作停", "把当前操作停", "把操作取消", "把当前操作取消",
+            "把桌面任务停", "把桌面任务取消",
+        ]
+        return explicitObjectFirst.contains(core)
     }
 
     public static func validatedWebURL(_ raw: String) -> URL? {

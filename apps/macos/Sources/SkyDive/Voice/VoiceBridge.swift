@@ -34,6 +34,10 @@ final class VoiceBridge: NSObject {
         model.setPanelMode(mode == .guide ? "guide" : "execute")
     }
 
+    func syncDesktopActive(_ active: Bool) {
+        model.setDesktopActive(active)
+    }
+
     /// Single voice entry inside the main panel composer: toggles voice input directly,
     /// streaming captions into CallStrip and immediately executing committed tasks.
     func quickCall() {

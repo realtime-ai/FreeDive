@@ -4,12 +4,19 @@ import DiveCore
 
 struct CommandPanel: View {
     @ObservedObject var session: SkyDiveSession
+    @ObservedObject private var voiceModel: Conversation
     @ObservedObject private var hotwords = HotwordStore.shared
     let resize: (CGSize) -> Void
     @FocusState private var inputFocused: Bool
     @FocusState private var followUpFocused: Bool
     @State private var copiedTrace = false
     @State private var showHotwordsPopover = false
+
+    init(session: SkyDiveSession, resize: @escaping (CGSize) -> Void) {
+        self.session = session
+        self._voiceModel = ObservedObject(wrappedValue: session.voice.model)
+        self.resize = resize
+    }
 
     private let brandBlue = Color(red: 0.12, green: 0.40, blue: 0.94)
     private let brandCyan = Color(red: 0.24, green: 0.80, blue: 1.0)
@@ -28,9 +35,21 @@ struct CommandPanel: View {
         session.compact && session.compactResultVisible && st.hasResult
     }
 
+    private var compactVoiceCaption: String {
+        voiceModel.caption.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var showVoiceInCompactIsland: Bool {
+        session.voiceActive || session.inCall
+    }
+
+    private var compactIslandWidth: CGFloat {
+        (showVoiceInCompactIsland && (!compactVoiceCaption.isEmpty || session.isWorking)) ? 364 : 276
+    }
+
     private var baseSize: CGSize {
         if isCompactResultCapsule { return CGSize(width: 444, height: 52) }
-        if session.compact { return CGSize(width: 276, height: 44) }
+        if session.compact { return CGSize(width: compactIslandWidth, height: 44) }
         if session.showSettings { return CGSize(width: 560, height: 548) }
         if st.phase == .confirming { return CGSize(width: 560, height: 446) }
         if st.phase != .idle {
@@ -170,16 +189,47 @@ struct CommandPanel: View {
                 )
                 .onHover { session.setCompactResultHovering($0) }
             } else {
+                let voiceCaption = compactVoiceCaption
+                let showVoiceInIsland = showVoiceInCompactIsland
+                let islandPrimaryText: String = {
+                    if showVoiceInIsland && !voiceCaption.isEmpty {
+                        return voiceCaption
+                    }
+                    if session.isWorking {
+                        return showVoiceInIsland && voiceModel.listening
+                            ? "\(phaseLabel) · 正在听你说…"
+                            : phaseLabel
+                    }
+                    if session.inCall {
+                        return voiceModel.state
+                    }
+                    return "OhMyDive"
+                }()
+                let islandWidth = compactIslandWidth
+
                 HStack(spacing: 9) {
                     Button { session.expandCompactResult() } label: {
                         HStack(spacing: 8) {
                             logoBadge
                                 .frame(width: 24, height: 24)
                                 .scaleEffect(0.8)
-                            Text(session.isWorking ? phaseLabel : (session.inCall ? session.voice.model.state : "OhMyDive"))
+                            if showVoiceInIsland {
+                                Circle()
+                                    .fill(voiceModel.muted ? Color.orange : Color.green)
+                                    .frame(width: 7, height: 7)
+                            }
+                            Text(islandPrimaryText)
                                 .font(.system(size: 13.5, weight: .semibold))
                                 .lineLimit(1)
-                            Spacer()
+                                .truncationMode(.head)
+                            if showVoiceInIsland && !voiceModel.speculativeStatus.isEmpty {
+                                Text(voiceModel.speculativeStatus)
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .padding(.horizontal, 5).padding(.vertical, 2)
+                                    .background(brandCyan.opacity(0.22), in: Capsule())
+                                    .foregroundStyle(brandCyan)
+                            }
+                            Spacer(minLength: 4)
                             if session.isWorking || session.inCall {
                                 Image(systemName: "chevron.down")
                                     .font(.system(size: 11, weight: .semibold))
@@ -201,7 +251,7 @@ struct CommandPanel: View {
                 .foregroundStyle(.white)
                 .padding(.leading, 10)
                 .padding(.trailing, session.isWorking ? 9 : 14)
-                .frame(width: 276, height: 44)
+                .frame(width: islandWidth, height: 44)
                 .background(
                     LinearGradient(colors: [Color(red: 0.07, green: 0.08, blue: 0.13).opacity(0.96), Color.black.opacity(0.94)],
                                    startPoint: .top, endPoint: .bottom),

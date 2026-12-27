@@ -48,6 +48,83 @@ STOP = {
     "我还没说完",
     "先别打断我",
 }
+STOP_LEAD = re.compile(
+    r"^(?:呃+|嗯+|啊+|哦+|噢+|哎+|诶+|喂+|那个|这个|好吧|好了|好|那|"
+    r"麻烦你|请|帮我|给我|替我|先|赶紧|赶快|马上|立刻|立即|现在|快|快点)+"
+)
+STOP_TAIL = re.compile(r"(?:一下|一下子|吧|了|啊|呀|哦|哈|啦|呢|掉)+$")
+EXPLICIT_DESKTOP_STOP = re.compile(
+    r"^(?:"
+    r"(?:停止|取消|终止|中止|停掉|停下|关掉|关闭|暂停|别再?|不要)"
+    r"(?:当前|这个|那个|刚才|现在|正在执行的?|桌面|所有|全部){0,3}"
+    r"(?:任务|操作|执行|动作|点击|运行|干活|桌面任务)"
+    r"|"
+    r"(?:把|将)"
+    r"(?:当前|这个|那个|刚才|现在|正在执行的?|桌面|所有|全部){0,3}"
+    r"(?:任务|操作|执行|动作|桌面任务)"
+    r"(?:停止|取消|终止|中止|停掉|停下|停|关掉|关闭|暂停)"
+    r")$"
+)
+SHORT_DESKTOP_STOP = {
+    "停",
+    "停下",
+    "停一下",
+    "停止",
+    "取消",
+    "算了",
+    "不用了",
+    "打住",
+    "别动",
+    "别再动",
+    "不要动",
+    "别点",
+    "别再点",
+    "不要点",
+    "别做",
+    "别再做",
+    "别搞",
+    "别再搞",
+    "别继续",
+    "别再继续",
+    "不要继续",
+    "停手",
+    "先停",
+    "先停下",
+    "别操作",
+}
+
+
+def strip_stop_affixes(text: str) -> str:
+    name = compact(text)
+    if not name:
+        return ""
+    prev = None
+    while name and name != prev:
+        prev = name
+        name = STOP_LEAD.sub("", name)
+        name = STOP_TAIL.sub("", name)
+    return name
+
+
+def is_explicit_desktop_stop(text: str) -> bool:
+    """True for unambiguous desktop-stop commands even with spoken fillers (e.g. '呃，先停止操作吧')."""
+    core = strip_stop_affixes(text)
+    if not core:
+        return False
+    return bool(EXPLICIT_DESKTOP_STOP.fullmatch(core))
+
+
+def is_desktop_stop(text: str, *, active: bool) -> bool:
+    """Matches natural spoken stop requests while avoiding speech-only pauses ('别说话') and negated launches."""
+    if is_explicit_desktop_stop(text):
+        return True
+    if not active:
+        return False
+    raw = compact(text)
+    if raw in SHORT_DESKTOP_STOP:
+        return True
+    core = strip_stop_affixes(text)
+    return core in SHORT_DESKTOP_STOP
 FILLER = re.compile(r"[啊嗯唔欸呃额噢哦哎诶唉]+|那个那个|这个这个")
 ACK = {
     "对",

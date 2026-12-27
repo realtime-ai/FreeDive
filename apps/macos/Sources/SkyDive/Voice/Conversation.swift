@@ -61,6 +61,7 @@ final class Conversation: ObservableObject {
     }
     private var voiceTarget = Conversation.replayPath != nil ? "console" : "panel"
     private var panelMode = "execute"
+    private var desktopActive = false
     func setVoiceTarget(_ target: String, panelMode: String) {
         self.voiceTarget = target
         self.panelMode = panelMode
@@ -69,6 +70,11 @@ final class Conversation: ObservableObject {
     func setPanelMode(_ panelMode: String) {
         self.panelMode = panelMode
         sendVoiceTarget()
+    }
+    func setDesktopActive(_ active: Bool) {
+        guard desktopActive != active else { return }
+        desktopActive = active
+        engine?.send(["kind": "desktop_state", "active": active])
     }
     private func sendVoiceTarget() {
         engine?.send([
@@ -400,6 +406,9 @@ final class Conversation: ObservableObject {
             }
             ready = true
             sendVoiceTarget()
+            if desktopActive {
+                engine?.send(["kind": "desktop_state", "active": true])
+            }
             if let replay { runReplay(replay) }
             if autoCall {
                 autoCall = false

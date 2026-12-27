@@ -11,6 +11,15 @@ struct AgentActionTests {
         #expect(LocalCommand.parse("打开百度") == .openURL(URL(string: "https://www.baidu.com")!))
         #expect(LocalCommand.isStop("停止操作"))
         #expect(LocalCommand.isStop("STOP"))
+        #expect(LocalCommand.isStop("先停止。"))
+        #expect(LocalCommand.isStop("先停止操作。"))
+        #expect(LocalCommand.isStop("呃，停止操作。"))
+        #expect(LocalCommand.isStop("帮我停止任务吧"))
+        #expect(LocalCommand.isStop("把当前任务停掉"))
+        #expect(!LocalCommand.isStop("不要打开日历"))
+        #expect(!LocalCommand.isStop("关闭窗口"))
+        #expect(!LocalCommand.isStop("停止播放音乐"))
+        #expect(!LocalCommand.isStop("帮我打开计算器"))
     }
 
     @Test func multiStepOrComplexGoesToModel() {

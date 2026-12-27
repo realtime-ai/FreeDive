@@ -250,11 +250,13 @@ final class SkyDiveSession: ObservableObject {
                     )
                     self.conversationTurns = self.conversation.turns
                     self.activeTask = nil
+                    self.voice.syncDesktopActive(false)
                     self.resolvePendingContinuationsOnStop()
                     self.refreshMemory()
                     self.handleTaskFinished()
                 }
             }
+            self.voice.syncDesktopActive(true)
             do {
                 try await engine.run(
                     goal: trimmed,
@@ -854,12 +856,14 @@ final class SkyDiveSession: ObservableObject {
                     )
                     self.conversationTurns = self.conversation.turns
                     self.voice.finish(self.state.message)
+                    self.voice.syncDesktopActive(false)
                     self.activeTask = nil
                     self.resolvePendingContinuationsOnStop()
                     self.refreshMemory()
                     self.handleTaskFinished()
                 }
             }
+            self.voice.syncDesktopActive(true)
 
             do {
                 try await engine.run(
@@ -971,6 +975,7 @@ final class SkyDiveSession: ObservableObject {
         activeTask?.cancel()
         activeTask = nil
         voice.finish(reason)
+        voice.syncDesktopActive(false)
         if expandPanel {
             expandCompactResult()
         }

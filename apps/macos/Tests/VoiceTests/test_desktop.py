@@ -1,6 +1,7 @@
 import asyncio
 from unittest import IsolatedAsyncioTestCase
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
+from duplex_voice.policy import is_desktop_stop, is_explicit_desktop_stop
 from skydive import SkySession, intent
 
 
@@ -192,3 +193,142 @@ class Desktop(IsolatedAsyncioTestCase):
         starts = self.events("desktop_start")
         self.assertEqual(len(starts), 2)
         self.assertEqual(starts[1]["mode"], "guide")
+
+    async def test_spoken_filler_stops_cancel_active_desktop_without_fast_front(self):
+        await self.s.control(
+            dict(kind="set_voice_target", target="panel", panel_mode="execute")
+        )
+        phrases = (
+            "先停止。",
+            "先停止操作。",
+            "呃，停止操作。",
+            "帮我停止任务吧",
+            "把当前任务停掉",
+            "别再点了",
+            "先别操作了",
+            "取消任务",
+        )
+        for phrase in phrases:
+            with self.subTest(phrase=phrase):
+                self.s.fast_tool.reset_mock()
+                await self.say("往下滑，继续往下滑。")
+                job = self.s.desktop
+                self.assertIsNotNone(job)
+                await self.say(phrase)
+                self.assertIsNone(self.s.desktop)
+                self.assertEqual(job.state, "cancelled")
+                self.assertEqual(self.events("desktop_cancel")[-1]["task_id"], job.id)
+                self.s.fast_tool.assert_not_awaited()
+
+    async def test_streaming_partial_explicit_stop_cancels_before_silence(self):
+        asr, jev = AsyncMock(), AsyncMock()
+        asr.one.return_value = dict(text="停止任务")
+        jev.one.return_value = dict(done_p=0.95, interrupt_p=None)
+        pipe = AsyncMock()
+        s = SkySession(pipe, [asr, jev], None, fast_tool=AsyncMock(return_value="不应调用"))
+        await s.ready(reference=False)
+        self.addAsyncCleanup(s.close)
+        s.vad = Mock(return_value=1)
+
+        await s.control(dict(kind="set_voice_target", target="panel", panel_mode="execute"))
+        await s.control(dict(kind="text", text="往下滑"))
+        if s.answer:
+            await s.answer
+        job = s.desktop
+        self.assertIsNotNone(job)
+
+        # Feed speech frames only (no silence yet): partial fires at frame ~16 and fast-cancels immediately.
+        for _ in range(20):
+            await s.feed((b"\x01\x10") * 512)
+            await asyncio.sleep(0)
+        if s.preview:
+            await s.preview
+
+        self.assertIsNone(s.desktop)
+        self.assertEqual(job.state, "cancelled")
+        cancels = [
+            c.args[0]
+            for c in pipe.event.await_args_list
+            if c.args[0]["kind"] == "desktop_cancel"
+        ]
+        self.assertEqual(len(cancels), 1)
+        self.assertEqual(cancels[0]["task_id"], job.id)
+
+        # Now feed silence so decide() commits the same turn cleanly without emitting duplicate desktop_stop.
+        asr.one.return_value = dict(text="停止任务。")
+        s.vad.return_value = 0
+        for _ in range(10):
+            await s.feed(bytes(2) * 512)
+            await asyncio.sleep(0)
+        if s.judging:
+            await s.judging
+        if s.answer:
+            await s.answer
+        stops = [
+            c.args[0]
+            for c in pipe.event.await_args_list
+            if c.args[0]["kind"] == "desktop_stop"
+        ]
+        self.assertFalse(stops)
+        self.assertEqual(s.lines, ["已停止桌面任务。"])
+        s.fast_tool.assert_not_awaited()
+
+    async def test_gui_active_desktop_state_enables_short_voice_stop(self):
+        await self.s.control(
+            dict(kind="set_voice_target", target="panel", panel_mode="execute")
+        )
+        await self.s.control(dict(kind="desktop_state", active=True))
+        self.s.fast_tool.reset_mock()
+        await self.say("先停止。")
+        stops = self.events("desktop_stop")
+        self.assertEqual(len(stops), 1)
+        self.assertEqual(stops[0]["task_id"], "panel")
+        self.s.fast_tool.assert_not_awaited()
+
+    async def test_fast_front_stop_marker_cancels_active_desktop(self):
+        await self.say("打开计算器")
+        job = self.s.desktop
+        self.assertIsNotNone(job)
+        self.s.fast_tool = AsyncMock(return_value="#STOP")
+        await self.say("这个先不用搞了")
+        self.assertIsNone(self.s.desktop)
+        self.assertEqual(job.state, "cancelled")
+        self.assertEqual(self.events("desktop_cancel")[-1]["task_id"], job.id)
+
+    async def test_panel_mid_task_steering_and_backchannel_safety(self):
+        await self.s.control(
+            dict(kind="set_voice_target", target="panel", panel_mode="execute")
+        )
+        await self.say("往下滑，继续往下滑。")
+        first = self.s.desktop
+        self.assertIsNotNone(first)
+
+        # Pure backchannels during an active task must NOT cancel or replace the task.
+        for ack in ("好的", "知道了", "嗯好"):
+            await self.say(ack)
+            self.assertIs(self.s.desktop, first)
+
+        # Mid-task voice directives in panel mode steer/replace the active run directly.
+        self.s.fast_tool.reset_mock()
+        await self.say("你看，回到主页。")
+        second = self.s.desktop
+        self.assertIsNotNone(second)
+        self.assertNotEqual(second.id, first.id)
+        self.assertEqual(first.state, "cancelled")
+        self.s.fast_tool.assert_not_awaited()
+
+        await self.say("嗯，帮我给那个Dash点个赞。")
+        third = self.s.desktop
+        self.assertIsNotNone(third)
+        self.assertNotEqual(third.id, second.id)
+        self.assertEqual(second.state, "cancelled")
+        self.s.fast_tool.assert_not_awaited()
+
+    def test_stop_matcher_precision(self):
+        self.assertTrue(is_explicit_desktop_stop("呃，先停止操作吧。"))
+        self.assertTrue(is_explicit_desktop_stop("把当前任务停掉"))
+        self.assertTrue(is_desktop_stop("先停止。", active=True))
+        self.assertFalse(is_desktop_stop("先停止。", active=False))
+        # Must never hijack speech-only pauses or normal close/negation actions.
+        for non_stop in ("你先别说话", "不要打开日历", "关掉日历", "关闭窗口", "停止播放音乐"):
+            self.assertFalse(is_desktop_stop(non_stop, active=True), msg=non_stop)
