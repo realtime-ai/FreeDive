@@ -67,6 +67,7 @@ final class SkyDiveSession: ObservableObject {
     @Published var showHistory = false
     @Published var shortcutRegistered = false
     @Published var taskTitle = ""
+    private var taskLogger: RunLogger?
 
     // Target capture scope (.auto = follow active window across displays, or lock a display/window)
     @Published var availableDisplays: [DisplayDescriptor] = []
@@ -244,6 +245,7 @@ final class SkyDiveSession: ObservableObject {
             )
         }
 
+        taskLogger = nil
         let config = EngineConfig(
             policy: TaskPolicy(
                 mode: .act,
@@ -286,6 +288,8 @@ final class SkyDiveSession: ObservableObject {
             }
             self.voice.syncDesktopActive(true)
             do {
+                let logger = RunLogger(fileURL: RunLogger.defaultLogURL())
+                self.taskLogger = logger
                 try await engine.run(
                     goal: trimmed,
                     apiKey: ModelCredentials.apiKey,
@@ -296,7 +300,7 @@ final class SkyDiveSession: ObservableObject {
                         guard let self, self.activeTaskGeneration == runGen else { return }
                         self.sharedContextThread = updated
                     },
-                    logger: RunLogger(fileURL: RunLogger.defaultLogURL()),
+                    logger: logger,
                     emit: { [weak self] event in
                         guard let self, self.activeTaskGeneration == runGen, self.state.activeID == taskID else { return }
                         self.state.receive(event, from: taskID)
@@ -712,6 +716,43 @@ final class SkyDiveSession: ObservableObject {
         }
     }
 
+    /// Copies the current task's timestamped JSONL lines from the unified `ohmydive.jsonl` log.
+    func copyAITrace() -> Bool {
+        let logURL = taskLogger?.currentTrace?.url ?? ExecutionTrace.defaultLogURL()
+        let content: String?
+        if let trace = taskLogger?.currentTrace, !trace.writeFailed, let url = trace.url {
+            content = ExecutionTrace.extractRunLines(from: url, runID: trace.runID)
+        } else {
+            content = ExecutionTrace.readRecentLines(from: logURL, limit: 200)
+        }
+        guard let content, !content.isEmpty else { return false }
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        return pb.setString(content, forType: .string)
+    }
+
+    /// Copies the recent unified AI log timeline (across tasks) from `ohmydive.jsonl`.
+    func copyRecentAITrace(limit: Int = 200) -> Bool {
+        let logURL = taskLogger?.currentTrace?.url ?? ExecutionTrace.defaultLogURL()
+        guard let content = ExecutionTrace.readRecentLines(from: logURL, limit: limit),
+              !content.isEmpty else { return false }
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        return pb.setString(content, forType: .string)
+    }
+
+    /// Reveals the unified `ohmydive.jsonl` log file (or its parent directory) in Finder.
+    func revealAITraceInFinder() {
+        let logURL = ExecutionTrace.defaultLogURL()
+        if FileManager.default.fileExists(atPath: logURL.path) {
+            NSWorkspace.shared.activateFileViewerSelecting([logURL])
+        } else {
+            let dir = logURL.deletingLastPathComponent()
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            NSWorkspace.shared.open(dir)
+        }
+    }
+
     /// Copies the structured execution trajectory (plus raw `last-run.log` if present)
     /// to the system clipboard for easy debugging and reproduction.
     func copyExecutionTrace() {
@@ -844,6 +885,7 @@ final class SkyDiveSession: ObservableObject {
             ? "已停掉旧任务，正切换到新指令…"
             : (plan.turn.kind == .followUp ? "正在结合前文继续执行（第 \(plan.turn.index) 轮）…" : "正在准备任务…")
         guard let taskID = state.start(maxSteps: maxSteps ?? 0, message: startMessage) else { return }
+        taskLogger = nil
 
         let config = EngineConfig(
             policy: TaskPolicy(
@@ -898,6 +940,8 @@ final class SkyDiveSession: ObservableObject {
             self.voice.syncDesktopActive(true)
 
             do {
+                let logger = RunLogger(fileURL: Conversation.replayPath == nil ? RunLogger.defaultLogURL() : nil)
+                self.taskLogger = logger
                 try await engine.run(
                     goal: trimmed,
                     apiKey: ModelCredentials.apiKey,
@@ -909,7 +953,7 @@ final class SkyDiveSession: ObservableObject {
                         guard let self, self.activeTaskGeneration == runGen || self.conversation.turns.contains(where: { $0.generation == runGen }) else { return }
                         self.sharedContextThread = updated
                     },
-                    logger: RunLogger(fileURL: Conversation.replayPath == nil ? RunLogger.defaultLogURL() : nil),
+                    logger: logger,
                     emit: { [weak self] event in
                         guard let self, self.activeTaskGeneration == runGen, self.state.activeID == taskID else { return }
                         self.state.receive(event, from: taskID)

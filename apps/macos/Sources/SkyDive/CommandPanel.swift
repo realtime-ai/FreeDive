@@ -9,7 +9,7 @@ struct CommandPanel: View {
     let resize: (CGSize) -> Void
     @FocusState private var inputFocused: Bool
     @FocusState private var followUpFocused: Bool
-    @State private var copiedTrace = false
+    @State private var traceFeedback: String?
     @State private var showHotwordsPopover = false
     @State private var apiKeyDraft = ""
     @State private var apiKeyFeedback: String?
@@ -522,6 +522,24 @@ struct CommandPanel: View {
 
     // MARK: - Active task
 
+    private enum TraceCopyMode { case currentRun, recentAll, fullLegacy }
+
+    private func copyTrace(_ mode: TraceCopyMode) {
+        switch mode {
+        case .currentRun:
+            traceFeedback = session.copyAITrace() ? "已复制" : "日志不可用"
+        case .recentAll:
+            traceFeedback = session.copyRecentAITrace() ? "已复制" : "暂无日志"
+        case .fullLegacy:
+            session.copyExecutionTrace()
+            traceFeedback = "已复制"
+        }
+        Task { @MainActor in
+            try? await Task.sleep(for: .seconds(1.5))
+            traceFeedback = nil
+        }
+    }
+
     private var activeTaskView: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 7) {
@@ -752,19 +770,19 @@ struct CommandPanel: View {
                         session.showHistory.toggle()
                     }
                 }
-                if !st.history.isEmpty || st.hasResult {
-                    Button {
-                        session.copyExecutionTrace()
-                        copiedTrace = true
-                        Task { @MainActor in
-                            try? await Task.sleep(for: .seconds(1.5))
-                            copiedTrace = false
-                        }
-                    } label: {
-                        Label(copiedTrace ? "已复制" : "复制轨迹", systemImage: copiedTrace ? "checkmark" : "doc.on.doc")
-                    }
-                    .help("复制完整执行轨迹与底层运行日志，方便复现与排查")
+                Menu {
+                    Button("复制本次任务 AI 日志（脱敏 JSONL）") { copyTrace(.currentRun) }
+                    Button("复制总体 AI 日志（最近 200 行）") { copyTrace(.recentAll) }
+                    Button("复制完整轨迹（可能含隐私）") { copyTrace(.fullLegacy) }
+                    Divider()
+                    Button("在访达中显示日志文件") { session.revealAITraceInFinder() }
+                } label: {
+                    Label(traceFeedback ?? "复制 AI 日志", systemImage: "doc.on.doc")
+                } primaryAction: {
+                    copyTrace(.currentRun)
                 }
+                .fixedSize()
+                .help("默认复制本次任务的结构化 JSONL 日志（带时间戳）。展开菜单可复制总体日志或打开日志文件。")
                 if st.hasResult {
                     Spacer()
                     if st.phase == .suspended {
@@ -932,6 +950,9 @@ struct CommandPanel: View {
                         .lineLimit(1)
                 }
                 Spacer()
+                Button("日志") { session.revealAITraceInFinder() }
+                    .font(.caption)
+                    .help("在访达中打开总体 AI 日志（ohmydive.jsonl）")
                 Button("热词 (\(hotwords.hotwords.count))") { showHotwordsPopover.toggle() }
                     .font(.caption)
                     .popover(isPresented: $showHotwordsPopover) {
