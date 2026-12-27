@@ -176,4 +176,36 @@ struct PhoneScreenTests {
         #expect(viewOnly.shortBadge == "仅可查看")
         #expect(viewOnly.panelSummary.detail.contains("屏幕指引"))
     }
+
+    @Test func testPasteAlertDetectorMatchesStrictDtpasteboardDialogsOnly() throws {
+        let chineseAlert = PhoneScreenText([
+            PhoneTextLine(text: "“聚焦”想要从“dtpasteboardd”粘贴", box: CGRect(x: 0.15, y: 0.42, width: 0.70, height: 0.04)),
+            PhoneTextLine(text: "不允许粘贴", box: CGRect(x: 0.22, y: 0.50, width: 0.25, height: 0.04)),
+            PhoneTextLine(text: "允许粘贴", box: CGRect(x: 0.52, y: 0.50, width: 0.25, height: 0.04)),
+        ])
+        let zhPoint = try #require(PhonePasteAlert.allowButton(in: chineseAlert))
+        #expect(abs(zhPoint.x - 0.645) < 0.01)
+        #expect(abs(zhPoint.y - 0.52) < 0.01)
+
+        let englishAlert = PhoneScreenText([
+            PhoneTextLine(text: "\"Spotlight\" would like to paste from \"dtpasteboardd\"", box: CGRect(x: 0.12, y: 0.42, width: 0.76, height: 0.04)),
+            PhoneTextLine(text: "Don't Allow Paste", box: CGRect(x: 0.20, y: 0.49, width: 0.60, height: 0.04)),
+            PhoneTextLine(text: "Allow Paste", box: CGRect(x: 0.20, y: 0.55, width: 0.60, height: 0.04)),
+        ])
+        #expect(PhonePasteAlert.allowButton(in: englishAlert) != nil)
+
+        // Must NEVER match generic permission, location, notification, or payment dialogs.
+        let cameraAlert = PhoneScreenText([
+            PhoneTextLine(text: "“微信”想访问您的相机", box: CGRect(x: 0.2, y: 0.42, width: 0.6, height: 0.04)),
+            PhoneTextLine(text: "不允许", box: CGRect(x: 0.2, y: 0.50, width: 0.25, height: 0.04)),
+            PhoneTextLine(text: "允许", box: CGRect(x: 0.55, y: 0.50, width: 0.25, height: 0.04)),
+        ])
+        #expect(PhonePasteAlert.allowButton(in: cameraAlert) == nil)
+
+        let strayPasteWords = PhoneScreenText([
+            PhoneTextLine(text: "设置", box: CGRect(x: 0.2, y: 0.1, width: 0.2, height: 0.04)),
+            PhoneTextLine(text: "允许粘贴", box: CGRect(x: 0.5, y: 0.5, width: 0.2, height: 0.04)),
+        ])
+        #expect(PhonePasteAlert.allowButton(in: strayPasteWords) == nil)
+    }
 }

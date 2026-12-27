@@ -84,9 +84,11 @@ enum PhoneLiveCheck {
                     : -1
                 print(String(format: "PHONE_CHECK spotlight_delta=%.4f", spotlightDelta))
 
-                // 3. Text injection (pasteboard path) + Vision OCR verification
+                // 3. Text injection (pasteboard path) + auto-allow paste alert + Vision OCR verification
                 try await phone.perform(.text("OhMyDive"), after: inputs)
-                try? await Task.sleep(for: .milliseconds(900))
+                let autoAllowedPaste = try await phone.confirmPasteAlertIfShown(after: inputs)
+                print("PHONE_CHECK paste_alert_auto_allowed=\(autoAllowedPaste)")
+                try? await Task.sleep(for: .milliseconds(600))
                 let typedOCR = try await phone.frames.latest?.words()
                 let sawTyped = typedOCR?.lines.contains { $0.text.localizedCaseInsensitiveContains("ohmydive") } ?? false
                 print("PHONE_CHECK text_inject_ocr_seen=\(sawTyped) lines=\(typedOCR?.lines.count ?? 0)")

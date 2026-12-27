@@ -265,6 +265,9 @@ final class PhoneAgentEngine {
                         try await open(name, view.humanInputs)
                     } else if let input = action.input(on: view.text) {
                         try await phone.perform(input, after: view.humanInputs)
+                        if case .text = input {
+                            _ = try await phone.confirmPasteAlertIfShown(after: view.humanInputs)
+                        }
                     } else {
                         return .next("这个编号不在当前画面里，没有执行。")
                     }
@@ -289,7 +292,8 @@ final class PhoneAgentEngine {
         try await phone.perform(.swipe(fromX: 0.5, fromY: 0.35, toX: 0.5, toY: 0.62, ms: 250), after: humanInputs)
         try await Task.sleep(for: .milliseconds(900))
         try await phone.perform(.text(name), after: humanInputs)
-        try await Task.sleep(for: .milliseconds(1300))
+        _ = try await phone.confirmPasteAlertIfShown(after: humanInputs)
+        try await Task.sleep(for: .milliseconds(900))
         try await phone.perform(.key(usage: PhoneAction.Key.enter, times: 1), after: humanInputs)
         try await Task.sleep(for: .milliseconds(900))
     }

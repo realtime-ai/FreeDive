@@ -317,15 +317,23 @@ struct CommandPanel: View {
             VStack(alignment: .leading, spacing: 0) {
                 Text("OhMyDive")
                     .font(.system(size: 17, weight: .bold, design: .rounded))
+                    .lineLimit(1)
                 Text(session.target == .phone ? "iPhone 助手" : "桌面助手")
                     .font(.system(size: 10.5, weight: .medium))
                     .foregroundStyle(session.target == .phone ? brandBlue : .secondary)
+                    .lineLimit(1)
             }
+            .fixedSize(horizontal: true, vertical: false)
             statusPill
                 .padding(.leading, 2)
-            Spacer()
+            Spacer(minLength: 4)
             if !session.isWorking {
-                windowPickerMenu
+                HStack(spacing: 6) {
+                    windowPickerMenu
+                    if session.target == .mac {
+                        targetQuickToggleButton
+                    }
+                }
                 Button {
                     session.showSettings.toggle()
                     if session.showSettings {
@@ -393,11 +401,11 @@ struct CommandPanel: View {
                     .truncationMode(.tail)
             }
             .foregroundStyle(session.target == .phone ? brandBlue : .primary)
-            .frame(maxWidth: 158)
+            .frame(maxWidth: session.target == .phone ? 156 : 112)
         }
         .menuStyle(.borderlessButton)
         .fixedSize()
-        .padding(.horizontal, 9)
+        .padding(.horizontal, 8)
         .frame(height: 26)
         .background(
             session.target == .phone ? brandBlue.opacity(0.13) : Color.primary.opacity(0.06),
@@ -411,6 +419,38 @@ struct CommandPanel: View {
         )
         .onTapGesture { session.refreshWindows() }
         .help("选择操作对象：iPhone、跟随前台的 Mac 窗口、单块显示器或单个窗口")
+    }
+
+    /// Direct one-click Mac ↔ iPhone toggle right in the top bar so iPhone mode is immediately discoverable.
+    private var targetQuickToggleButton: some View {
+        let toPhone = (session.target == .mac)
+        return Button {
+            session.target = toPhone ? .phone : .mac
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: toPhone ? "iphone" : "macwindow")
+                    .font(.system(size: 11, weight: .semibold))
+                Text(toPhone ? "iPhone" : "Mac")
+                    .font(.system(size: 11.5, weight: .semibold))
+            }
+            .foregroundStyle(toPhone ? brandBlue : .secondary)
+            .padding(.horizontal, 9)
+            .frame(height: 26)
+            .background(
+                toPhone ? brandBlue.opacity(0.11) : Color.primary.opacity(0.06),
+                in: Capsule()
+            )
+            .overlay(
+                Capsule().strokeBorder(
+                    toPhone ? brandBlue.opacity(0.28) : Color.clear,
+                    lineWidth: 0.8
+                )
+            )
+        }
+        .buttonStyle(.plain)
+        .fixedSize()
+        .accessibilityLabel(toPhone ? "切换到操作 iPhone" : "切换回操作 Mac")
+        .help(toPhone ? "一键切换到操作 USB 连接的 iPhone" : "关闭 iPhone 窗口并回到操作 Mac")
     }
 
     private var scopeIcon: String {

@@ -57,6 +57,7 @@ final class PhoneSession: ObservableObject {
     private var retry: Task<Void, Never>?
     private var pairing: String?
     private var hintEnd: Task<Void, Never>?
+    private var pasteWatch: Task<Void, Never>?
 
     private var fingerIsDown = false
     private var lastTouch = CGPoint.zero
@@ -97,6 +98,8 @@ final class PhoneSession: ObservableObject {
         opening += 1
         frameOpening.withLock { $0 = nil }
         retry?.cancel()
+        pasteWatch?.cancel()
+        pasteWatch = nil
         helper?.stop()
         helper = nil
         let capture = capture
@@ -471,6 +474,58 @@ final class PhoneSession: ObservableObject {
         guard text.utf8.count <= 8192 else { return show("这段文字太长，一次最多粘贴约 2700 个汉字") }
         personActs()
         helper?.send(.text(text))
+        watchAndAutoAllowHumanPaste(expectedHumanInputs: humanInputs)
+    }
+
+    /// Watches briefly after a human text/paste injection and taps iOS's strict
+    /// `dtpasteboardd` "允许粘贴 / Allow Paste" alert if it appears.
+    private func watchAndAutoAllowHumanPaste(expectedHumanInputs: Int) {
+        pasteWatch?.cancel()
+        pasteWatch = Task { [weak self] in
+            let delaysMs = [220, 260, 280, 320]
+            for delay in delaysMs {
+                try? await Task.sleep(for: .milliseconds(delay))
+                guard !Task.isCancelled, let self else { return }
+                guard self.isOpen, self.status.canTouch, !self.fingerIsDown,
+                      self.humanInputs == expectedHumanInputs,
+                      let frame = self.frames.latest else { return }
+                guard let screen = try? await frame.words(),
+                      !Task.isCancelled,
+                      self.isOpen, self.status.canTouch, !self.fingerIsDown,
+                      self.humanInputs == expectedHumanInputs else { return }
+                if let point = PhonePasteAlert.allowButton(in: screen) {
+                    RunLogger.appendLine("PHONE_PASTE_AUTO_ALLOW mode=human")
+                    self.send(PhoneTouch(phase: .down, x: point.x, y: point.y))
+                    try? await Task.sleep(for: .milliseconds(45))
+                    self.send(PhoneTouch(phase: .up, x: point.x, y: point.y))
+                    self.show("已自动允许粘贴")
+                    return
+                }
+            }
+        }
+    }
+
+    /// Watches briefly after an agent `.text(...)` injection and automatically taps
+    /// iOS's strict `dtpasteboardd` "允许粘贴 / Allow Paste" alert if it appears.
+    @discardableResult
+    func confirmPasteAlertIfShown(after humanInputs: Int) async throws -> Bool {
+        let delaysMs = [220, 260, 280, 320]
+        for delay in delaysMs {
+            try await Task.sleep(for: .milliseconds(delay))
+            try Task.checkCancellation()
+            guard self.humanInputs == humanInputs else { throw PhoneAgentError.revoked }
+            guard status.canTouch, let frame = frames.latest else { return false }
+            guard let screen = try? await frame.words() else { continue }
+            try Task.checkCancellation()
+            guard self.humanInputs == humanInputs else { throw PhoneAgentError.revoked }
+            if let point = PhonePasteAlert.allowButton(in: screen) {
+                RunLogger.appendLine("PHONE_PASTE_AUTO_ALLOW mode=agent")
+                try await perform(.tap(x: point.x, y: point.y), after: humanInputs)
+                try await Task.sleep(for: .milliseconds(320))
+                return true
+            }
+        }
+        return false
     }
 
     func pasteFromMac() {
@@ -495,6 +550,8 @@ final class PhoneSession: ObservableObject {
 
     /// Lifts the finger and all keys without meaning a tap. Safe to repeat.
     func cancelInput() {
+        pasteWatch?.cancel()
+        pasteWatch = nil
         if fingerIsDown {
             fingerIsDown = false
             touch(.cancel, lastTouch)

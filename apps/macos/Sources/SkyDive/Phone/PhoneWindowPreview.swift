@@ -51,17 +51,20 @@ enum PhoneWindowPreview {
                   (try? data.write(to: folder.appendingPathComponent("\(name).png"))) != nil else { continue }
             written += 1
         }
-        // Also render OhMyDive's main CommandPanel integrated in iPhone mode (setup vs ready).
-        let panelCases: [(String, PhoneStatus)] = [
-            ("0-panel-phone-setup", live(.unavailable(.imageMissing))),
-            ("0-panel-phone-ready", live(.ready)),
+        // Also render OhMyDive's main CommandPanel in Mac idle (showing direct iPhone button) and iPhone modes.
+        let panelCases: [(String, ControlTarget, PhoneStatus?, CGSize)] = [
+            ("0-panel-mac-idle", .mac, nil, CGSize(width: 560, height: 336)),
+            ("0-panel-phone-setup", .phone, live(.unavailable(.imageMissing)), CGSize(width: 560, height: 378)),
+            ("0-panel-phone-ready", .phone, live(.ready), CGSize(width: 560, height: 378)),
         ]
         var panelWritten = 0
-        for (name, phoneStatus) in panelCases {
+        for (name, targetMode, phoneStatus, panelSize) in panelCases {
             let session = SkyDiveSession(overlay: ScreenOverlay(), takeover: TakeoverMonitor())
-            session.target = .phone
-            session.phone.preview(phoneStatus, frame: frame)
-            let panelSize = CGSize(width: 560, height: 378)
+            session.permissionReminderDismissed = true
+            session.target = targetMode
+            if let phoneStatus {
+                session.phone.preview(phoneStatus, frame: frame)
+            }
             let view = NSHostingView(rootView: CommandPanel(session: session, resize: { _ in }))
             let window = NSWindow(
                 contentRect: NSRect(origin: .zero, size: panelSize),
