@@ -33,8 +33,9 @@ public struct CropBox: Equatable, Sendable {
 /// Computes an automatic active-window crop rectangle inside a high-resolution display so vision models
 /// see 1.5x–3x larger UI details without losing full-display background capture or app-switching ability.
 public enum ActiveWindowCrop {
-    /// Minimum active window size eligible for auto-cropping (avoids cropping to tiny popovers/tooltips).
-    public static let minWindowWidth: Double = 320
+    /// Minimum active window size eligible for auto-cropping (avoids cropping to tiny popovers/tooltips
+    /// while still cropping compact macOS utilities such as Calculator ~232x322pt).
+    public static let minWindowWidth: Double = 200
     public static let minWindowHeight: Double = 240
     /// If the active window already covers >= 82% of the display, keep full display (includes menu bar).
     public static let maxAreaCoverageRatio: Double = 0.82

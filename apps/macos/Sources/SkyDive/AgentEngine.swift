@@ -623,6 +623,7 @@ final class AgentEngine {
         var loopEscalatedToDeepSeek = false
         var lastProcessedRevision = 0
         var lastScreenHash: UInt64?
+        var lastUIStateDigest: UInt64?
         var lastActionCompletedMs: Double = 0
         var lastRawClickCoords: (x: Int, y: Int, rect: CGRect)?
         var previousJPEG: Data?
@@ -642,9 +643,30 @@ final class AgentEngine {
         }
 
         var handledHealthGen: UInt64 = 0
+        func computeUIStateDigest(appName: String, windowTitle: String, snapshot: AccessibilitySnapshot) -> UInt64 {
+            var hash: UInt64 = 14695981039346656037
+            func mix(_ s: String) {
+                for byte in s.utf8 {
+                    hash ^= UInt64(byte)
+                    hash &*= 1099511628211
+                }
+                hash ^= 0xFF
+                hash &*= 1099511628211
+            }
+            mix(appName)
+            mix(windowTitle)
+            mix(snapshot.focusedField ?? "")
+            mix(snapshot.visibleTextSummary)
+            for el in snapshot.elements {
+                mix("\(el.model.id):\(el.model.role):\(el.model.title)=\(el.model.value)")
+            }
+            return hash
+        }
+
         func resetCaptureHistory() {
             lastProcessedRevision = 0
             lastScreenHash = nil
+            lastUIStateDigest = nil
             lastSentScreenshotHash = nil
             hadErrorOrBrakeOnLastStep = true
             loopGuard.resetFrameAnchor()
@@ -1062,10 +1084,13 @@ final class AgentEngine {
             let frame = capture.stream.latestLiveFrame ?? frameResult.frame
             let (decisionImage, _) = frame.cropped(to: decisionRect, displayRect: capture.frame)
             lastProcessedRevision = frame.revision
-            let screenChanged = lastScreenHash != frame.metrics.screenHash
+            let uiStateDigest = computeUIStateDigest(appName: activeContext.appName, windowTitle: activeContext.windowTitle, snapshot: axSnapshot)
+            let uiStateChanged = (lastUIStateDigest != nil && uiStateDigest != lastUIStateDigest)
+            let screenChanged = (lastScreenHash != frame.metrics.screenHash) || uiStateChanged
             if screenChanged { triedOnCurrentScreen = [] }
             lastScreenHash = frame.metrics.screenHash
-            loopGuard.observeFrame(revision: frame.revision, screenHash: frame.metrics.screenHash)
+            lastUIStateDigest = uiStateDigest
+            loopGuard.observeFrame(revision: frame.revision, screenHash: frame.metrics.screenHash, uiStateDigest: uiStateDigest)
             emit(.captureStats(frame.stats))
 
             var cachedJPEG: Data?
@@ -1093,7 +1118,7 @@ final class AgentEngine {
                 )
             }
 
-            if frameResult.timedOut && !lastActionWasVerifiedShell {
+            if frameResult.timedOut && !lastActionWasVerifiedShell && !uiStateChanged {
                 let pct = String(format: "%.1f%%", frame.stats.lastChangeRatio * 100)
                 reflectionHint = "8 FPS 监测到屏幕在执行上一步后未产生显著变化（当前变化约 \(pct)）。请反思原因：操作是否已生效、是否需要换控件/滚动/按键，或任务是否已经完成。"
                 forceSyncReflectNext = true
@@ -1612,8 +1637,13 @@ final class AgentEngine {
                                         } ?? false
                                         if case .click(let cid, let cx, let cy, _) = action {
                                             // Only block chained type/click after clicking a true navigation/chrome control
-                                            // (buttons, links, menu items, tabs), NOT when clicking a document canvas / scroll area.
-                                            line1WasNonEditableClick = (isNavChromeEl || hitLooksNavChrome) && !(isEditableEl || isEditableLabel || hitLooksEditable)
+                                            // (buttons, links, menu items, tabs), NOT when clicking a document canvas / scroll area
+                                            // or in-place keypad/calculator digits (e.g. clicking 9, 9, ×, 1, 0, 0 in one burst).
+                                            let isInPlaceKeypad = LoopGuard.isRepeatableKeypadOrStepperAction(action)
+                                                || activeContext.appName.localizedCaseInsensitiveContains("calculator")
+                                                || activeContext.appName.contains("计算器")
+                                            line1WasNonEditableClick = (isNavChromeEl || hitLooksNavChrome)
+                                                && !(isEditableEl || isEditableLabel || hitLooksEditable || isInPlaceKeypad)
                                             if let hit = input.lastClickHit, !hit.isEmpty {
                                                 firstClickHitInfo = hit
                                             }

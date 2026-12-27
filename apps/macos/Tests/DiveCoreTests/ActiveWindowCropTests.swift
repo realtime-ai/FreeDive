@@ -36,4 +36,11 @@ struct ActiveWindowCropTests {
         let crop = ActiveWindowCrop.compute(display: externalDisplay, window: win)
         #expect(crop == CropBox(x: 76, y: -1224, width: 1148, height: 808))
     }
+
+    @Test func cropsCompactUtilityWindowLikeCalculator() {
+        // macOS Basic Calculator (~232x322) should be cropped for crisp digits & sensitive change detection.
+        let calculator = CropBox(x: 400, y: 200, width: 232, height: 322)
+        let crop = ActiveWindowCrop.compute(display: display, window: calculator)
+        #expect(crop == CropBox(x: 376, y: 176, width: 280, height: 370))
+    }
 }

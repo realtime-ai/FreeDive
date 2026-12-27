@@ -27,7 +27,8 @@ public enum CoordinateSnapper {
 
         // Stage 1: Named snap — if the model named a specific control (e.g. "Post", "发送", "搜索框")
         // and a matching AX control lies within 48 normalized units (~60–110pt), snap to its center.
-        if cleanLabel.count >= 2, !genericLabels.contains(cleanLabel) {
+        let hasSpecificLabel = cleanLabel.count >= 2 && !genericLabels.contains(cleanLabel)
+        if hasSpecificLabel {
             var bestNamed: (element: WindowElement, dist: Double)?
             for el in enabled {
                 let title = el.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -44,10 +45,14 @@ public enum CoordinateSnapper {
             if let hit = bestNamed {
                 return hit.element
             }
+            // The model named a specific visible control (e.g. floating right-click menu item "撤回")
+            // that is NOT present in the main window's AX tree. Never hijack that coordinate onto an
+            // unrelated underlying main-window button (e.g. "快速会议") via blind proximity snapping.
+            return nil
         }
 
-        // Stage 2: Tight proximity snap — rescue slight ±10..25pt misses on small/medium interactive
-        // controls without hijacking intentional clicks on big containers or blank canvas.
+        // Stage 2: Tight proximity snap (only for unlabeled or generic-labeled clicks) — rescue slight
+        // ±10..25pt misses on small/medium interactive controls without hijacking blank canvas or popups.
         var candidates: [(element: WindowElement, edgeDist: Double, centerDist: Double)] = []
         for el in enabled {
             guard interactiveRoles.contains(el.role) else { continue }

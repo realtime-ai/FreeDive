@@ -30,4 +30,19 @@ struct CoordinateSnapperTests {
         // Disabled control is never snapped to.
         #expect(CoordinateSnapper.snap(x: 825, y: 815, label: "DisabledBtn", elements: elements) == nil)
     }
+
+    @Test func neverHijacksFloatingContextMenuItemOntoUnrelatedUnderlyingButton() {
+        // Reproduces #Daily:#30: right-click context menu item "撤回" floats over WeCom's
+        // underlying toolbar button "快速会议". Because "撤回" is a specific label not in the
+        // main window's AX tree, CoordinateSnapper MUST return nil rather than snapping to "快速会议".
+        let wecomButtons = [
+            WindowElement(id: 1, role: "AXButton", title: "快速会议", x: 930, y: 740, width: 42, height: 32)
+        ]
+        let hit = CoordinateSnapper.snap(x: 950, y: 755, label: "撤回", elements: wecomButtons)
+        #expect(hit == nil)
+
+        // When the model actually wants "快速会议", Stage 1 named snap still matches cleanly.
+        let intentional = CoordinateSnapper.snap(x: 950, y: 755, label: "快速会议", elements: wecomButtons)
+        #expect(intentional?.id == 1)
+    }
 }

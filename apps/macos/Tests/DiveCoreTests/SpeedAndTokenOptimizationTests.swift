@@ -348,4 +348,35 @@ struct SpeedAndTokenOptimizationTests {
         ))
         #expect(standaloneSend == .proceed)
     }
+
+    @Test("Plan A always attaches a fresh screenshot after rightClick or hover even with identical frame hash")
+    func rightClickAndHoverAlwaysAttachScreenshot() {
+        let afterRightClick = ScreenshotPolicy.evaluate(ScreenshotDecisionInput(
+            stepIndex: 8,
+            goal: "帮我撤回消息",
+            mode: .act,
+            appName: "企业微信",
+            previousAppName: "企业微信",
+            windowTitle: "企业微信",
+            previousWindowTitle: "企业微信",
+            screenHash: 999_999,
+            lastSentScreenshotHash: 999_999,
+            lastAction: .rightClick(elementId: 1, x: nil, y: nil, label: "消息气泡")
+        ))
+        #expect(afterRightClick == .attachImage(reason: "context_menu_or_hover"))
+
+        let afterHover = ScreenshotPolicy.evaluate(ScreenshotDecisionInput(
+            stepIndex: 4,
+            goal: "展开悬停菜单",
+            mode: .act,
+            appName: "Safari",
+            previousAppName: "Safari",
+            windowTitle: "Home",
+            previousWindowTitle: "Home",
+            screenHash: 888_888,
+            lastSentScreenshotHash: 888_888,
+            lastAction: .hover(elementId: nil, x: 400, y: 300, label: "行操作")
+        ))
+        #expect(afterHover == .attachImage(reason: "context_menu_or_hover"))
+    }
 }

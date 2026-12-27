@@ -454,11 +454,19 @@ final class InputController {
             await activateAppIfNeeded(pid: targetPID)
             try Task.checkCancellation()
             try validateTarget()
-            let snapped = (id == nil && x != nil && y != nil) ? snappedElement(x: x!, y: y!, label: label, snapshot: snapshot) : nil
-            let resolved = snapshot.element(id: id) ?? snapped
-            let point = try resolvePoint(elementId: resolved?.model.id ?? id, x: x, y: y, snapshot: snapshot, windowFrame: windowFrame)
-            try await clickOrPress(element: resolved, at: point, pid: targetPID)
-            if snapped != nil && lastActionMethod == "click" { lastActionMethod = "click-snap" }
+            if let id {
+                let resolved = snapshot.element(id: id)
+                let point = try resolvePoint(elementId: id, x: x, y: y, snapshot: snapshot, windowFrame: windowFrame)
+                try await clickOrPress(element: resolved, at: point, pid: targetPID)
+            } else {
+                // Coordinate clicks MUST dispatch a real foreground mouse click rather than AXPress:
+                // AXPress targets underlying main-window AX nodes directly and pierces straight through
+                // floating right-click context menus, popovers, and Qt/Electron overlays (e.g. WeCom "撤回").
+                let snapped = (x != nil && y != nil) ? snappedElement(x: x!, y: y!, label: label, snapshot: snapshot) : nil
+                let point = try resolvePoint(elementId: snapped?.model.id, x: x, y: y, snapshot: snapshot, windowFrame: windowFrame)
+                try await clickAndFocus(at: point, pid: targetPID, button: .left, clicks: 1)
+                lastActionMethod = snapped != nil ? "click-snap" : "click"
+            }
 
         case .doubleClick(let id, let x, let y, let label):
             try ensureTrusted()

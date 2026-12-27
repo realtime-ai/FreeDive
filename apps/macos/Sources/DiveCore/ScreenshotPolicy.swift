@@ -168,6 +168,16 @@ public enum ScreenshotPolicy {
             }
         }
 
+        // --- Red-light: rightClick / hover reveals floating menus or tooltips not present in static AX ---
+        if let lastAction = input.lastAction {
+            switch lastAction {
+            case .rightClick, .hover:
+                return .attachImage(reason: "context_menu_or_hover")
+            default:
+                break
+            }
+        }
+
         // --- Red-light: Foreground app switched (needs fresh visual context) ---
         if let prevApp = input.previousAppName,
            !prevApp.isEmpty,

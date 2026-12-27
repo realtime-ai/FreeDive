@@ -205,6 +205,41 @@ struct ChangeGateAndSafetyTests {
             guardState.recordExecuted(screenHash: UInt64(0x100 + i), action: s)
         }
     }
+
+    @Test func loopGuardAllowsCalculator99x100WhenAXStateAdvancesDespiteStaticRevision() {
+        // Reproduces #Daily:#29: clicking "9" twice (and "0" three times for 1000) in Calculator
+        // when the 1080p capture revision stays at 1 (<0.3% pixels changed) while AX display text updates.
+        var guardState = LoopGuard(maxReflections: 2)
+        let click9 = AgentAction.click(elementId: 9, x: nil, y: nil, label: "9")
+        let click0 = AgentAction.click(elementId: 10, x: nil, y: nil, label: "0")
+
+        // Step 1: display shows "0" (rev=1, uiDigest=1) -> click "9"
+        guardState.observeFrame(revision: 1, screenHash: 0x1001, uiStateDigest: 1)
+        #expect(guardState.checkBeforeExecute(screenHash: 0x1001, action: click9) == .ok)
+        guardState.recordExecuted(screenHash: 0x1001, action: click9)
+
+        // Step 2: display updated to "9" (rev STILL 1, uiDigest=2) -> second click "9" MUST succeed!
+        guardState.observeFrame(revision: 1, screenHash: 0x1002, uiStateDigest: 2)
+        #expect(guardState.checkBeforeExecute(screenHash: 0x1002, action: click9) == .ok)
+        guardState.recordExecuted(screenHash: 0x1002, action: click9)
+
+        // Repeated "0" presses for 1000 (4 consecutive presses) succeed as long as UI digest advances.
+        for i in 1...4 {
+            let digest = UInt64(10 + i)
+            let hash = UInt64(0x2000 + i)
+            guardState.observeFrame(revision: 1, screenHash: hash, uiStateDigest: digest)
+            #expect(guardState.checkBeforeExecute(screenHash: hash, action: click0) == .ok)
+            guardState.recordExecuted(screenHash: hash, action: click0)
+        }
+
+        // If a click genuinely fails to change BOTH revision and AX UI digest (missed/broken click),
+        // LoopGuard MUST still catch the duplicate on the very next retry!
+        guardState.observeFrame(revision: 1, screenHash: 0x2099, uiStateDigest: 14)
+        guard case .needsReflection = guardState.checkBeforeExecute(screenHash: 0x2099, action: click0) else {
+            Issue.record("Expected LoopGuard to still catch stagnant duplicate click when neither rev nor AX digest changed")
+            return
+        }
+    }
 }
 
 extension ChangeGateAndSafetyTests {

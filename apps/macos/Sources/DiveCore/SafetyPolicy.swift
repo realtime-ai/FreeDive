@@ -115,7 +115,36 @@ public struct LoopGuard: Sendable {
 
     private struct Record: Hashable {
         let screenHash: UInt64
+        let uiStateDigest: UInt64?
         let actionKey: String
+    }
+
+    /// Recognizes in-place keypad / calculator / stepper / directional controls where pressing
+    /// the exact same button multiple times in a row (e.g. `9`, `9`, `×`, `1`, `0`, `0` or
+    /// repeated Backspace / arrow keys) is legitimate user progress whenever UI state changes.
+    public static func isRepeatableKeypadOrStepperAction(_ action: AgentAction) -> Bool {
+        switch action {
+        case .click(_, _, _, let label), .doubleClick(_, _, _, let label):
+            let trimmed = label.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !trimmed.isEmpty else { return false }
+            let keypadTokens: Set<String> = [
+                "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "00", ".",
+                "+", "-", "−", "×", "÷", "*", "/", "=", "%", "±", "+/-",
+                "c", "ac", "ce", "⌫", "delete", "backspace", "clear",
+                "加", "减", "乘", "除", "等于", "退格", "清除", "上一页", "下一页",
+                "increment", "decrement", "up", "down", "left", "right"
+            ]
+            return keypadTokens.contains(trimmed)
+        case .hotkey(let key, let mods) where mods.isEmpty:
+            let k = key.lowercased()
+            let repeatableKeys: Set<String> = [
+                "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", ".", "+", "-", "*", "/", "=",
+                "backspace", "delete", "up", "down", "left", "right", "pageup", "pagedown", "tab", "space"
+            ]
+            return repeatableKeys.contains(k)
+        default:
+            return false
+        }
     }
 
     /// Quantizes normalized coordinates to a 20-unit grid so a few pixels of model jitter
@@ -148,10 +177,13 @@ public struct LoopGuard: Sendable {
     }
 
     private var executedCount: [Record: Int] = [:]
-    /// Last significantly changed frame. Sub-threshold redraws (hover rings, caret blink, focus
-    /// outlines) keep the capture revision but jitter the perceptual hash, which let the same
-    /// missed click through as if it were on a "new" screen.
-    private var frameAnchor: (revision: Int, hash: UInt64)?
+    /// Last significantly changed frame or AX UI state. Sub-threshold redraws (hover rings,
+    /// caret blink, focus outlines) keep both revision and uiStateDigest unchanged so a missed
+    /// click cannot masquerade as a new screen, whereas genuine small UI updates (like a
+    /// Calculator digit changing "0" -> "9" -> "99" on a 1080p display) advance `uiStateDigest`
+    /// and update the anchor cleanly.
+    private var frameAnchor: (revision: Int, uiStateDigest: UInt64?, hash: UInt64)?
+    private var currentUIStateDigest: UInt64?
     private var reflectedRecords: Set<Record> = []
     private var lastScreenHash: UInt64?
     private var stagnantSteps = 0
@@ -169,17 +201,27 @@ public struct LoopGuard: Sendable {
         self.maxReflections = maxReflections
     }
 
-    /// Call once per observed frame. Repeat-action detection keys on the hash of the frame that
-    /// started the current revision; stagnation tracking keeps using the raw per-step hash.
-    public mutating func observeFrame(revision: Int, screenHash: UInt64) {
-        if frameAnchor?.revision != revision {
-            frameAnchor = (revision, screenHash)
+    /// Call once per observed frame. Repeat-action detection keys on the anchor hash and live
+    /// AX UI digest; whenever either capture revision or AX UI digest advances, refresh the
+    /// anchor and clear stagnation counters.
+    public mutating func observeFrame(revision: Int, screenHash: UInt64, uiStateDigest: UInt64? = nil) {
+        let revChanged = frameAnchor?.revision != revision
+        let uiChanged = (uiStateDigest != nil && frameAnchor?.uiStateDigest != uiStateDigest)
+        if frameAnchor == nil || revChanged || uiChanged {
+            frameAnchor = (revision, uiStateDigest, screenHash)
+            if uiChanged {
+                stagnantSteps = 0
+                stagnantReflectionCount = 0
+                lastStagnantReflectedStep = -1
+            }
         }
+        currentUIStateDigest = uiStateDigest
     }
 
     /// Call when the capture stream restarts (revisions restart from zero).
     public mutating func resetFrameAnchor() {
         frameAnchor = nil
+        currentUIStateDigest = nil
     }
 
     private func repeatKeyHash(_ screenHash: UInt64) -> UInt64 {
@@ -242,7 +284,7 @@ public struct LoopGuard: Sendable {
         }
 
         let actionKey = Self.quantizedKey(for: action)
-        let record = Record(screenHash: repeatKeyHash(screenHash), actionKey: actionKey)
+        let record = Record(screenHash: repeatKeyHash(screenHash), uiStateDigest: currentUIStateDigest, actionKey: actionKey)
         let priorRuns = executedCount[record] ?? 0
 
         if priorRuns >= 2 {
@@ -272,11 +314,15 @@ public struct LoopGuard: Sendable {
         }
 
         // Cross-step consecutive identical non-scroll action guard (catches repeats even when minor pixel drift changes screenHash).
+        // Allow up to 8 consecutive presses for genuine keypad/stepper controls (e.g. typing 999 or 1000 on Calculator)
+        // as long as the UI state actually changed between presses (unchanged states are already caught by `priorRuns` above).
         if action.isScroll {
             return .ok
         }
-        if actionKey == lastPrimaryActionKey && consecutiveSameActionCount >= 2 {
-            if warnedSameActionKey == actionKey || consecutiveSameActionCount >= 3 {
+        let consecutiveWarnAt = Self.isRepeatableKeypadOrStepperAction(action) ? 8 : 2
+        let consecutiveStopAt = consecutiveWarnAt + 1
+        if actionKey == lastPrimaryActionKey && consecutiveSameActionCount >= consecutiveWarnAt {
+            if warnedSameActionKey == actionKey || consecutiveSameActionCount >= consecutiveStopAt {
                 return .stop("动作「\(action.shortDescription)」已连续重复执行多次，已停止并交由你接管")
             }
             warnedSameActionKey = actionKey
@@ -307,7 +353,7 @@ public struct LoopGuard: Sendable {
         consecutiveWaits = 0
 
         let actionKey = Self.quantizedKey(for: action)
-        let record = Record(screenHash: repeatKeyHash(screenHash), actionKey: actionKey)
+        let record = Record(screenHash: repeatKeyHash(screenHash), uiStateDigest: currentUIStateDigest, actionKey: actionKey)
         executedCount[record, default: 0] += 1
 
         let isNewCanvasStroke = action.isCanvasStroke && actionKey != lastPrimaryActionKey
