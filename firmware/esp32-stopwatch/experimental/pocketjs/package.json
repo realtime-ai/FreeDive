@@ -1,0 +1,17 @@
+{
+  "name": "ohmydive-stopwatch-pocketjs",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Experimental PocketJS dial UI for the OhMyDive M5Stack StopWatch firmware",
+  "scripts": {
+    "compile": "bun node_modules/@pocketjs/framework/tools/pocket.ts compile --config app/pocket.host.config.ts --aot --out .build/aot-check",
+    "preview": "bun tools/preview.ts",
+    "build:firmware": "bash build.sh"
+  },
+  "dependencies": {
+    "@pocketjs/framework": "0.18.0",
+    "@pocketjs/targets": "0.2.0",
+    "solid-js": "1.9.14"
+  }
+}

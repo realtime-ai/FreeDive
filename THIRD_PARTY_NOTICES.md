@@ -19,3 +19,8 @@ OhMyDive includes, embeds, or builds upon the following third-party components a
 4. **Go Dependencies for `sky-mqtt`**
    - Location: `server/sky-mqtt/go.mod`
    - Direct dependencies: `github.com/mochi-mqtt/server/v2` (MIT), `github.com/eclipse/paho.golang` (EPL-2.0 / EDL-1.0), `github.com/klauspost/compress` (BSD-3-Clause / Apache-2.0 / MIT), `github.com/google/uuid` (BSD-3-Clause).
+
+5. **PocketJS Experimental Dial (`firmware/esp32-stopwatch/experimental/pocketjs/`)**
+   - `@pocketjs/framework`, `@pocketjs/targets` (MIT and the licenses listed in those packages) and `solid-js` (MIT): installed at build time, not vendored.
+   - Noto Sans SC (SIL OFL 1.1, `app/fonts/NotoSansSC-OFL.txt`): the font is downloaded at build time; title images in `app/images/` are rendered from it.
+   - `app/fonts/charset.txt`: characters ranked with the word frequencies of `fxsjy/jieba` (MIT).

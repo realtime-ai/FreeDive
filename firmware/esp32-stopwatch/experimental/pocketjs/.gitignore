@@ -1,0 +1,5 @@
+node_modules/
+.build/
+app/.build/
+app/fonts/*.otf
+app/.pocket/

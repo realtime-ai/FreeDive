@@ -1,0 +1,32 @@
+{
+  "images/title_wait.png": {
+    "format": "rgba4"
+  },
+  "images/title_ready.png": {
+    "format": "rgba4"
+  },
+  "images/title_run.png": {
+    "format": "rgba4"
+  },
+  "images/title_alert.png": {
+    "format": "rgba4"
+  },
+  "images/title_stop.png": {
+    "format": "rgba4"
+  },
+  "images/icon_wait.png": {
+    "format": "rgba4"
+  },
+  "images/icon_ready.png": {
+    "format": "rgba4"
+  },
+  "images/icon_run.png": {
+    "format": "rgba4"
+  },
+  "images/icon_alert.png": {
+    "format": "rgba4"
+  },
+  "images/icon_stop.png": {
+    "format": "rgba4"
+  }
+}
