@@ -22,6 +22,10 @@
 
 语音控制是可选功能，需要额外配置，见[语音说明](macos/duplex-voice.md)。
 
+## 在 Mac 上控制 iPhone
+
+用数据线连接 iPhone，再从面板右上角的菜单选「操作 iPhone」。需要的准备和步骤见[控制 iPhone](macos/iphone-control.md)。
+
 ## 和其他 AI 工具一起用
 
 Mac 应用运行时，同一台 Mac 上支持 MCP（让 AI 工具调用其他应用的一种通用方式）的 AI 工具，可以通过 `http://127.0.0.1:18791/mcp` 把桌面任务交给它。如果这些工具要求它操作终端或密码管理器，它会拒绝。详见[接入说明](../skills/workbuddy-ohmydive/SKILL.md)。

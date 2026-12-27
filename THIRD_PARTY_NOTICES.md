@@ -19,3 +19,9 @@ OhMyDive includes, embeds, or builds upon the following third-party components a
 4. **Go Dependencies for `sky-mqtt`**
    - Location: `server/sky-mqtt/go.mod`
    - Direct dependencies: `github.com/mochi-mqtt/server/v2` (MIT), `github.com/eclipse/paho.golang` (EPL-2.0 / EDL-1.0), `github.com/klauspost/compress` (BSD-3-Clause / Apache-2.0 / MIT), `github.com/google/uuid` (BSD-3-Clause).
+
+5. **agent-mobile (iPhone control)**
+   - Location: `apps/macos/PhoneHelper/` uses its `mirror-input` crate (fetched by Cargo at a fixed commit), and the files in `apps/macos/Sources/DiveCore/Phone/` and `apps/macos/Sources/SkyDive/Phone/` that say so in their first lines are adapted from it.
+   - Source: `francize/agent-mobile`, commit `ed328234ed24b460e38d1df376d010137b65b7ec`
+   - License: MIT License (Copyright (c) 2026 agent-mobile contributors), full text in `apps/macos/PhoneHelper/LICENSE-agent-mobile`
+   - Other Rust dependencies: listed with their versions in `apps/macos/PhoneHelper/Cargo.lock`.

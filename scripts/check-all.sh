@@ -26,6 +26,13 @@ swift test --package-path "$ROOT/packages/LiveHarness"
 echo "==> [2/7] macOS desktop package: apps/macos"
 swift test --package-path "$ROOT/apps/macos"
 
+if command -v cargo >/dev/null; then
+  echo "==> [2b/7] iPhone touch helper: apps/macos/PhoneHelper"
+  cargo test --locked --manifest-path "$ROOT/apps/macos/PhoneHelper/Cargo.toml"
+else
+  echo "==> [2b/7] Skipped iPhone touch helper: cargo not found"
+fi
+
 echo "==> [3/7] iOS 27+ companion packages & syntax: apps/ios"
 "$ROOT/apps/ios/scripts/check-all.sh"
 

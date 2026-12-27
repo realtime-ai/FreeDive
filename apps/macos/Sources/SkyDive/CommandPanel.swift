@@ -4,6 +4,7 @@ import DiveCore
 
 struct CommandPanel: View {
     @ObservedObject var session: SkyDiveSession
+    @ObservedObject private var phone: PhoneSession
     @ObservedObject private var voiceModel: Conversation
     @ObservedObject private var hotwords = HotwordStore.shared
     let resize: (CGSize) -> Void
@@ -16,6 +17,7 @@ struct CommandPanel: View {
 
     init(session: SkyDiveSession, resize: @escaping (CGSize) -> Void) {
         self.session = session
+        self._phone = ObservedObject(wrappedValue: session.phone)
         self._voiceModel = ObservedObject(wrappedValue: session.voice.model)
         self.resize = resize
     }
@@ -26,6 +28,7 @@ struct CommandPanel: View {
 
     private var showPermissionCard: Bool { st.phase == .idle && session.shouldShowPermissionCard }
     private var showRestartBanner: Bool { st.phase == .idle && session.shouldShowRestartBanner }
+    private var showPhoneStrip: Bool { st.phase == .idle && session.target == .phone && !session.showSettings }
 
     private var panelSize: CGSize {
         var size = baseSize
@@ -72,6 +75,7 @@ struct CommandPanel: View {
         }
         if showPermissionCard { return CGSize(width: 560, height: 478 + voiceBannerExtra) }
         if showRestartBanner { return CGSize(width: 560, height: 432 + voiceBannerExtra) }
+        if showPhoneStrip { return CGSize(width: 560, height: 378 + voiceBannerExtra) }
         return CGSize(width: 560, height: 336 + voiceBannerExtra)
     }
 
@@ -91,6 +95,8 @@ struct CommandPanel: View {
                     } else if st.phase == .idle {
                         if showPermissionCard || showRestartBanner {
                             permissionOnboardingCard
+                        } else if showPhoneStrip {
+                            phoneStatusStrip
                         }
                         composerView
                     } else {
@@ -169,22 +175,39 @@ struct CommandPanel: View {
             .shadow(color: brandBlue.opacity(0.35), radius: 5, y: 2)
     }
 
+    private var statusPillColor: Color {
+        if session.isWorking { return phone.agentIsWaiting && session.target == .phone ? .orange : phaseColor }
+        if session.target == .phone {
+            if phone.status.canTouch { return .green }
+            if phone.status.hasPicture || phone.status.capture == .reconnecting || phone.status.device != nil { return .orange }
+            return Color.secondary.opacity(0.55)
+        }
+        if session.inCall { return Color.green }
+        if session.voiceActive { return brandBlue }
+        return Color.secondary.opacity(0.55)
+    }
+
     private var statusPill: some View {
         HStack(spacing: 5) {
             Circle()
-                .fill(session.isWorking ? phaseColor : (session.inCall ? Color.green : (session.voiceActive ? brandBlue : Color.secondary.opacity(0.55))))
+                .fill(statusPillColor)
                 .frame(width: 6, height: 6)
             Text(statusText)
                 .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(session.isWorking ? phaseColor : .secondary)
+                .foregroundStyle((session.isWorking || session.target == .phone) ? statusPillColor : .secondary)
         }
         .padding(.horizontal, 8)
         .frame(height: 22)
-        .background((session.isWorking ? phaseColor : Color.primary).opacity(0.08), in: Capsule())
+        .background(((session.isWorking || session.target == .phone) ? statusPillColor : Color.primary).opacity(0.08), in: Capsule())
+        .fixedSize(horizontal: true, vertical: false)
     }
 
     private var statusText: String {
-        if session.isWorking { return phaseLabel }
+        if session.isWorking {
+            if session.target == .phone && phone.agentIsWaiting { return "人工接管" }
+            return phaseLabel
+        }
+        if session.target == .phone { return phone.status.shortBadge }
         if session.voiceActive { return session.voice.model.state }
         if !session.missingPermissions.isEmpty { return "待授权 \(session.missingPermissions.count) 项" }
         return "就绪"
@@ -209,12 +232,16 @@ struct CommandPanel: View {
                         return voiceCaption
                     }
                     if session.isWorking {
+                        let prefix = session.target == .phone ? "iPhone · " : ""
                         return showVoiceInIsland && voiceModel.listening
-                            ? "\(phaseLabel) · 正在听你说…"
-                            : phaseLabel
+                            ? "\(prefix)\(phaseLabel) · 正在听你说…"
+                            : "\(prefix)\(phaseLabel)"
                     }
                     if session.inCall {
                         return voiceModel.state
+                    }
+                    if session.target == .phone {
+                        return "iPhone · \(phone.status.shortBadge)"
                     }
                     return "OhMyDive"
                 }()
@@ -290,9 +317,9 @@ struct CommandPanel: View {
             VStack(alignment: .leading, spacing: 0) {
                 Text("OhMyDive")
                     .font(.system(size: 17, weight: .bold, design: .rounded))
-                Text("桌面助手")
+                Text(session.target == .phone ? "iPhone 助手" : "桌面助手")
                     .font(.system(size: 10.5, weight: .medium))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(session.target == .phone ? brandBlue : .secondary)
             }
             statusPill
                 .padding(.leading, 2)
@@ -331,6 +358,69 @@ struct CommandPanel: View {
 
     private var windowPickerMenu: some View {
         Menu {
+            Section("操作对象") {
+                Button {
+                    session.target = .phone
+                } label: {
+                    Label("操作 iPhone", systemImage: session.target == .phone ? "checkmark" : "iphone")
+                }
+                .disabled(session.isWorking)
+                if session.target == .phone {
+                    Button {
+                        session.focusPhoneWindow()
+                    } label: {
+                        Label("显示 iPhone 窗口", systemImage: "rectangle.portrait.on.rectangle.portrait")
+                    }
+                    Button {
+                        session.target = .mac
+                    } label: {
+                        Label("回到操作 Mac", systemImage: "macwindow")
+                    }
+                    .disabled(session.isWorking)
+                }
+            }
+            if session.target != .phone {
+                Divider()
+                macScopeItems
+            }
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: scopeIcon)
+                    .font(.system(size: 11, weight: .semibold))
+                Text(session.selectedWindowLabel)
+                    .font(.system(size: 12, weight: .medium))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
+            .foregroundStyle(session.target == .phone ? brandBlue : .primary)
+            .frame(maxWidth: 158)
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+        .padding(.horizontal, 9)
+        .frame(height: 26)
+        .background(
+            session.target == .phone ? brandBlue.opacity(0.13) : Color.primary.opacity(0.06),
+            in: Capsule()
+        )
+        .overlay(
+            Capsule().strokeBorder(
+                session.target == .phone ? brandBlue.opacity(0.28) : Color.clear,
+                lineWidth: 0.8
+            )
+        )
+        .onTapGesture { session.refreshWindows() }
+        .help("选择操作对象：iPhone、跟随前台的 Mac 窗口、单块显示器或单个窗口")
+    }
+
+    private var scopeIcon: String {
+        if session.target == .phone { return "iphone" }
+        if session.captureScope.lockedDisplayID != nil { return "display" }
+        return session.availableDisplays.count > 1 && session.captureScope == .auto ? "display.2" : "macwindow"
+    }
+
+    private var macScopeItems: some View {
+        Group {
             Button {
                 session.captureScope = .auto
             } label: {
@@ -372,29 +462,14 @@ struct CommandPanel: View {
                 Divider()
                 Button("刷新列表") { session.refreshWindows() }
             }
-        } label: {
-            HStack(spacing: 4) {
-                Image(systemName: session.captureScope.lockedDisplayID != nil ? "display" : (session.availableDisplays.count > 1 && session.captureScope == .auto ? "display.2" : "macwindow"))
-                    .font(.system(size: 11))
-                Text(session.selectedWindowLabel)
-                    .font(.system(size: 12, weight: .medium))
-                    .lineLimit(1)
-            }
-            .padding(.horizontal, 9)
-            .frame(height: 26)
-            .background(Color.primary.opacity(0.06), in: Capsule())
         }
-        .menuStyle(.borderlessButton)
-        .fixedSize()
-        .onTapGesture { session.refreshWindows() }
-        .help("选择观察范围：多屏自动跟随、锁定单块显示器或单个窗口")
     }
 
     // MARK: - Idle
 
     private var modeSwitch: some View {
         HStack(spacing: 6) {
-            modeButton(.act, icon: "bolt.fill", hint: "由助手操作电脑")
+            modeButton(.act, icon: "bolt.fill", hint: session.target == .phone ? "由助手操作 iPhone" : "由助手操作电脑")
             modeButton(.guide, icon: "cursorarrow.rays", hint: "我来操作，逐步提示")
         }
         .padding(4)
@@ -435,7 +510,7 @@ struct CommandPanel: View {
         VStack(alignment: .leading, spacing: 10) {
             VStack(alignment: .leading, spacing: 12) {
                 HStack {
-                    TextField("想在电脑上做什么？", text: $session.promptText)
+                    TextField(session.target == .phone ? "想在 iPhone 上做什么？" : "想在电脑上做什么？", text: $session.promptText)
                         .textFieldStyle(.plain)
                         .font(.system(size: 18, weight: .medium))
                         .focused($inputFocused)
@@ -492,7 +567,16 @@ struct CommandPanel: View {
 
             HStack(spacing: 7) {
                 Text("试试").font(.caption).foregroundStyle(.secondary)
-                if session.mode == .act {
+                if session.target == .phone {
+                    if session.mode == .act {
+                        quickChip("查看电量", icon: "battery.75percent", command: "打开设置，查看电池健康")
+                        quickChip("设个闹钟", icon: "alarm", command: "在时钟里设一个明天早上 7:30 的闹钟")
+                        quickChip("查天气", icon: "cloud.sun", command: "打开天气，告诉我明天要不要带伞")
+                    } else {
+                        quickChip("打开深色模式", icon: "moon", command: "教我打开深色模式")
+                        quickChip("清理空间", icon: "internaldrive", command: "带我看看哪些 App 占的空间最多")
+                    }
+                } else if session.mode == .act {
                     quickChip("打开计算器", icon: "plus.forwardslash.minus", command: "打开计算器")
                     quickChip("白板画马", icon: "scribble.variable", command: "打开 Excalidraw 白板，画一匹马")
                     quickChip("查看存储空间", icon: "internaldrive", command: "打开系统设置，查看剩余存储空间")
@@ -541,6 +625,90 @@ struct CommandPanel: View {
         }
     }
 
+    private var phoneStatusStrip: some View {
+        let summary = phone.status.panelSummary
+        let accent: Color = phone.status.canTouch ? .green : (phone.status.hasPicture ? .orange : brandBlue)
+        return HStack(spacing: 10) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .fill(accent.opacity(0.14))
+                    .frame(width: 32, height: 32)
+                Image(systemName: phone.status.canTouch ? "iphone.radiowaves.left.and.right" : "iphone")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(accent)
+            }
+
+            VStack(alignment: .leading, spacing: 1.5) {
+                Text(summary.title)
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .lineLimit(1)
+                Text(summary.detail)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
+
+            Spacer(minLength: 4)
+
+            phoneStripActions
+        }
+        .padding(.horizontal, 11)
+        .padding(.vertical, 8)
+        .background(accent.opacity(0.075), in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 13, style: .continuous)
+                .strokeBorder(accent.opacity(0.22), lineWidth: 0.9)
+        )
+    }
+
+    @ViewBuilder
+    private var phoneStripActions: some View {
+        switch phone.status.card {
+        case .allowCamera:
+            Button("打开设置") { phone.openCameraSettings() }
+                .buttonStyle(.borderedProminent)
+                .tint(brandBlue)
+                .controlSize(.small)
+        case .installImage(let replace):
+            Button("安装支持文件") { phone.installImage(replace: replace) }
+                .buttonStyle(.borderedProminent)
+                .tint(brandBlue)
+                .controlSize(.small)
+        case .installingImage:
+            HStack(spacing: 5) {
+                ProgressView().controlSize(.mini)
+                Text("安装中").font(.caption).foregroundStyle(.secondary)
+            }
+        case .developerMode:
+            Button("重新检测") { phone.tryAgain() }
+                .buttonStyle(.borderedProminent)
+                .tint(brandBlue)
+                .controlSize(.small)
+        case .needsXcode, .imageFailed, .busy, .touchFailed:
+            HStack(spacing: 6) {
+                if phone.status.hasPicture && session.mode == .act {
+                    Button("用指引") { session.mode = .guide }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                }
+                Button("查看窗口") { session.focusPhoneWindow() }
+                    .buttonStyle(.borderedProminent)
+                    .tint(brandBlue)
+                    .controlSize(.small)
+            }
+        default:
+            HStack(spacing: 6) {
+                Button("查看窗口") { session.focusPhoneWindow() }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                Button("回 Mac") { session.target = .mac }
+                    .font(.caption)
+                    .buttonStyle(.link)
+            }
+        }
+    }
+
     private var activeTaskView: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 7) {
@@ -550,6 +718,14 @@ struct CommandPanel: View {
                 Text(phaseLabel)
                     .font(.system(size: 14, weight: .semibold))
                     .foregroundStyle(phaseColor)
+                if session.target == .phone {
+                    Label(phone.agentIsWaiting ? "人工接管中" : "iPhone", systemImage: phone.agentIsWaiting ? "hand.raised.fill" : "iphone")
+                        .font(.system(size: 11, weight: .semibold))
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background((phone.agentIsWaiting ? Color.orange : brandBlue).opacity(0.14), in: Capsule())
+                        .foregroundStyle(phone.agentIsWaiting ? Color.orange : brandBlue)
+                }
                 if let path = st.lastPath {
                     Text(path.rawValue)
                         .font(.system(size: 11, weight: .medium))
@@ -570,6 +746,19 @@ struct CommandPanel: View {
                     .foregroundStyle(.purple)
                 }
                 Spacer()
+                if session.target == .phone {
+                    Button {
+                        session.focusPhoneWindow()
+                    } label: {
+                        Label("手机窗口", systemImage: "iphone")
+                            .font(.system(size: 11, weight: .medium))
+                            .padding(.horizontal, 8)
+                            .frame(height: 24)
+                            .background(Color.primary.opacity(0.06), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .help("将 iPhone 实时画面窗口置前")
+                }
                 if session.isWorking { stopButton }
             }
             Label(session.taskTitle, systemImage: st.hasResult ? (st.phase == .completed ? "checkmark.circle.fill" : "exclamationmark.circle") : "scope")
@@ -1194,28 +1383,37 @@ struct CommandPanel: View {
     private var footerBar: some View {
         HStack(spacing: 8) {
             if !session.isWorking && !session.showSettings {
-                Menu {
-                    ForEach(DecisionMode.allCases, id: \.self) { option in
-                        Button {
-                            session.decisionMode = option
-                        } label: {
-                            if session.decisionMode == option {
-                                Label(option.rawValue, systemImage: "checkmark")
-                            } else {
-                                Text(option.rawValue)
-                            }
-                        }
-                    }
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "cpu")
-                        Text("策略 · \(session.decisionMode.rawValue)")
+                if session.target == .phone {
+                    HStack(spacing: 5) {
+                        Image(systemName: "cable.connector")
+                        Text("USB 直连 · 不占用 Mac 键鼠")
                     }
                     .font(.caption.weight(.medium))
+                    .foregroundStyle(.secondary)
+                } else {
+                    Menu {
+                        ForEach(DecisionMode.allCases, id: \.self) { option in
+                            Button {
+                                session.decisionMode = option
+                            } label: {
+                                if session.decisionMode == option {
+                                    Label(option.rawValue, systemImage: "checkmark")
+                                } else {
+                                    Text(option.rawValue)
+                                }
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "cpu")
+                            Text("策略 · \(session.decisionMode.rawValue)")
+                        }
+                        .font(.caption.weight(.medium))
+                    }
+                    .menuStyle(.borderlessButton)
+                    .fixedSize()
+                    .help("切换快决策自动重试 / 极速直出")
                 }
-                .menuStyle(.borderlessButton)
-                .fixedSize()
-                .help("切换快决策自动重试 / 极速直出")
             }
 
             if !session.isWorking && !session.missingPermissions.isEmpty {
@@ -1237,6 +1435,12 @@ struct CommandPanel: View {
     }
 
     private var footerHint: String {
+        if session.target == .phone {
+            if session.isWorking {
+                return session.mode == .act ? "在 iPhone 窗口操作可随时接管 · 连按两次 Esc 停止" : "按蓝圈在手机上操作 · 连按两次 Esc 停止指引"
+            }
+            return "关闭 iPhone 窗口即回到 Mac · ⌥⇧Space 收起面板"
+        }
         if session.isWorking {
             return session.mode == .act ? "动鼠标 1 秒后自动继续 · 连按 Esc 立即接管" : "连按两次 Esc 停止指引"
         }

@@ -20,6 +20,17 @@ if [[ ! -x "$omni_root/Helpers/qwen3_asr_server" || ! -f "$omni_root/Frameworks/
     exit 1
 fi
 mkdir -p "$app/Contents/Helpers" "$app/Contents/Frameworks" "$resources/Licenses/omni-asr"
+# Touch channel of the iPhone window. Everything else works without it, so a Mac without Rust can still package.
+phone_helper=0
+if command -v cargo >/dev/null; then
+    cargo build --release --locked --manifest-path PhoneHelper/Cargo.toml --target-dir PhoneHelper/target
+    cp PhoneHelper/target/release/ohmydive-phone "$app/Contents/Helpers/"
+    mkdir -p "$resources/Licenses/agent-mobile"
+    cp PhoneHelper/LICENSE-agent-mobile "$resources/Licenses/agent-mobile/LICENSE"
+    phone_helper=1
+else
+    echo "Warning: cargo not found, so this app cannot control an iPhone. Install Rust from https://rustup.rs and package again." >&2
+fi
 cp "$omni_root/Helpers/qwen3_asr_server" "$app/Contents/Helpers/"
 cp "$omni_root/Frameworks/libmlx.dylib" "$app/Contents/Frameworks/"
 cp "$omni_root/Frameworks/mlx.metallib" "$resources/mlx.metallib"
@@ -47,6 +58,7 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
     <key>NSAllowsLocalNetworking</key><true/>
   </dict>
   <key>NSMicrophoneUsageDescription</key><string>开始语音通话后，OhMyDive 在本机识别指令、判断打断并消除回声。</string>
+  <key>NSCameraUsageDescription</key><string>macOS 把 USB iPhone 的画面归入相机权限。OhMyDive 只用它显示手机画面，不会使用 Mac 的摄像头。</string>
   <key>NSScreenCaptureUsageDescription</key><string>以 8 FPS 监测目标窗口画面变化，用于 OhMyDive 视觉感知与操作指引。</string>
 </dict>
 </plist>
@@ -55,6 +67,9 @@ PLIST
 sign_identity="${OHMYDIVE_SIGN_IDENTITY:--}"
 codesign --force --sign "$sign_identity" "$app/Contents/Frameworks/libmlx.dylib"
 codesign --force --sign "$sign_identity" "$app/Contents/Helpers/qwen3_asr_server"
+if [[ "$phone_helper" -eq 1 ]]; then
+    codesign --force --sign "$sign_identity" "$app/Contents/Helpers/ohmydive-phone"
+fi
 codesign --force --sign "$sign_identity" "$app"
 codesign --verify --deep --strict "$app"
 if [[ -e dist/OhMyDive.app ]]; then

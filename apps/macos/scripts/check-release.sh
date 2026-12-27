@@ -8,6 +8,10 @@ scripts/package.sh
 codesign --verify --deep --strict dist/OhMyDive.app
 test -s dist/OhMyDive.app/Contents/Resources/AppIcon.icns
 test -x dist/OhMyDive.app/Contents/Helpers/qwen3_asr_server
+if command -v cargo >/dev/null; then
+    test -x dist/OhMyDive.app/Contents/Helpers/ohmydive-phone
+    test -s dist/OhMyDive.app/Contents/Resources/Licenses/agent-mobile/LICENSE
+fi
 test -s dist/OhMyDive.app/Contents/Frameworks/libmlx.dylib
 test -s dist/OhMyDive.app/Contents/Resources/mlx.metallib
 test -L dist/OhMyDive.app/Contents/Frameworks/mlx.metallib

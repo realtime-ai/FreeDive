@@ -31,6 +31,12 @@ enum PermissionNeed: String, CaseIterable, Identifiable {
     }
 }
 
+/// What the tasks work on.
+enum ControlTarget: Equatable {
+    case mac
+    case phone
+}
+
 @MainActor
 final class SkyDiveSession: ObservableObject {
     // Composer & Mode
@@ -75,6 +81,35 @@ final class SkyDiveSession: ObservableObject {
     @Published var availableWindows: [WindowDescriptor] = []
     @Published var captureScope: CaptureScope = .auto
     private(set) var lastExternalPID: pid_t?
+
+    /// The iPhone window is open while this is `.phone`. A conversation does not go on from one device to the other.
+    @Published var target: ControlTarget = .mac {
+        didSet {
+            guard oldValue != target else { return }
+            startNewConversation(clearText: false)
+            refreshPermissions()
+        }
+    }
+    let phone = PhoneSession()
+    private lazy var phoneEngine = PhoneAgentEngine(phone: phone)
+    var onFocusPhoneWindow: (() -> Void)?
+    var onFocusMainPanel: (() -> Void)?
+
+    func focusPhoneWindow() {
+        guard target == .phone else { return }
+        onFocusPhoneWindow?()
+    }
+
+    func focusMainPanel() {
+        compact = false
+        showSettings = false
+        onFocusMainPanel?()
+    }
+
+    func switchToPhoneGuide() {
+        mode = .guide
+        focusMainPanel()
+    }
 
     // Permissions (managed inline in panel settings + drag-to-authorize onboarding card)
     @Published var accessibilityTrusted = AXIsProcessTrusted()
@@ -144,7 +179,7 @@ final class SkyDiveSession: ObservableObject {
     func waitForPreviousRun() async { await activeTask?.value }
     func prepareVoicePrePlan(specID: String, goal: String, guide: Bool) {
         let trimmed = goal.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, !isWorking, !SpeculativeRiskClassifier.isHighRiskGoal(trimmed) else { return }
+        guard target == .mac, !trimmed.isEmpty, !isWorking, !SpeculativeRiskClassifier.isHighRiskGoal(trimmed) else { return }
         let targetMode: AgentMode = guide ? .guide : .act
         let config = EngineConfig(
             policy: TaskPolicy(
@@ -227,6 +262,8 @@ final class SkyDiveSession: ObservableObject {
             )
         }
 
+        // External tasks always work on the Mac.
+        let continueConversation = continueConversation && target == .mac
         if !continueConversation {
             conversation.reset()
             conversationTurns = []
@@ -411,6 +448,10 @@ final class SkyDiveSession: ObservableObject {
     var isWorking: Bool { activeTask != nil || state.isActive }
 
     var selectedWindowLabel: String {
+        if target == .phone {
+            let name = phone.status.device?.name.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return name.isEmpty ? "操作 iPhone" : "iPhone · \(name)"
+        }
         switch captureScope {
         case .auto:
             return availableDisplays.count > 1 ? "自动跟随·多屏" : "自动跟随前台"
@@ -512,7 +553,9 @@ final class SkyDiveSession: ObservableObject {
     }
 
     var requiredPermissions: [PermissionNeed] {
-        mode == .act ? [.accessibility, .screenRecording] : [.screenRecording]
+        // The iPhone window asks for what the phone needs.
+        if target == .phone { return [] }
+        return mode == .act ? [.accessibility, .screenRecording] : [.screenRecording]
     }
 
     func isGranted(_ need: PermissionNeed) -> Bool {
@@ -677,7 +720,7 @@ final class SkyDiveSession: ObservableObject {
 
     /// Starts a fresh multi-turn conversation: stops any active task + in-flight LLM, clears
     /// conversation history and persisted LLM ContextThread, and returns to the idle composer.
-    func startNewConversation() {
+    func startNewConversation(clearText: Bool = true) {
         if isWorking {
             stop(reason: "已开启新对话，旧任务已停止", expandPanel: false)
         }
@@ -690,8 +733,10 @@ final class SkyDiveSession: ObservableObject {
         compactResultVisible = false
         state.reset()
         showHistory = false
-        promptText = ""
-        followUpText = ""
+        if clearText {
+            promptText = ""
+            followUpText = ""
+        }
     }
 
     func expandCompactResult() {
@@ -740,7 +785,8 @@ final class SkyDiveSession: ObservableObject {
         if playCompletionSound {
             CompletionSound.play(success: succeeded)
         }
-        if succeeded {
+        // The mark is at the cursor of the Mac, which a task on the phone never moved.
+        if succeeded, target == .mac {
             overlay.showCompletionCheckmark()
         }
 
@@ -925,6 +971,9 @@ final class SkyDiveSession: ObservableObject {
         compactResultVisible = false
         refreshPermissions()
         taskTitle = trimmed
+        if target == .phone && ((mode == .act && !phone.status.canTouch) || (mode == .guide && !phone.status.hasPicture)) {
+            focusPhoneWindow()
+        }
 
         let startMessage = plan.turn.kind == .steer
             ? "已停掉旧任务，正切换到新指令…"
@@ -985,6 +1034,11 @@ final class SkyDiveSession: ObservableObject {
             self.voice.syncDesktopActive(true)
 
             do {
+                if self.target == .phone {
+                    try await self.runOnPhone(goal: trimmed, priorContext: plan.priorContextForModel, thread: startingThread,
+                                              taskID: taskID, generation: runGen)
+                    return
+                }
                 let logger = RunLogger(fileURL: Conversation.replayPath == nil ? RunLogger.defaultLogURL() : nil)
                 self.taskLogger = logger
                 try await engine.run(
@@ -1063,6 +1117,77 @@ final class SkyDiveSession: ObservableObject {
                 state.receive(.failed(error.localizedDescription), from: taskID)
             }
         }
+    }
+
+    private func runOnPhone(goal: String, priorContext: String?, thread: ContextThread, taskID: UUID, generation: UInt64) async throws {
+        let logger = RunLogger(fileURL: RunLogger.defaultLogURL())
+        taskLogger = logger
+        let trace = logger.startTrace(mode: mode)
+        do {
+            try await runPhoneSteps(goal: goal, priorContext: priorContext, thread: thread, taskID: taskID,
+                                    generation: generation, logger: logger, trace: trace)
+            trace.finish()
+        } catch {
+            let reason = Task.isCancelled ? ExecutionTrace.Reason.cancelled : RunLogger.classify(error)
+            trace.finish(reason == .cancelled ? .cancelled : .failed, reason: reason)
+            throw error
+        }
+    }
+
+    private func runPhoneSteps(goal: String, priorContext: String?, thread: ContextThread, taskID: UUID, generation: UInt64,
+                               logger: RunLogger, trace: ExecutionTrace) async throws {
+        try await phoneEngine.run(
+            goal: goal,
+            guide: mode == .guide,
+            apiKey: ModelCredentials.apiKey,
+            maxSteps: maxSteps,
+            priorContext: priorContext,
+            thread: thread,
+            logger: logger,
+            callbacks: .init(
+                threadChanged: { [weak self] updated in
+                    guard let self, self.activeTaskGeneration == generation || self.conversation.turns.contains(where: { $0.generation == generation }) else { return }
+                    self.sharedContextThread = updated
+                },
+                emit: { [weak self] event in
+                    trace.observe(event)
+                    guard let self, self.activeTaskGeneration == generation, self.state.activeID == taskID else { return }
+                    self.state.receive(event, from: taskID)
+                    switch event {
+                    case .guiding, .requestConfirmation, .acting, .observing: self.voice.progress(self.state)
+                    default: break
+                    }
+                },
+                confirm: { [weak self] _ in
+                    guard let self else { return false }
+                    self.compact = false
+                    let approved = await withTaskCancellationHandler {
+                        await withCheckedContinuation { cont in
+                            if Task.isCancelled { cont.resume(returning: false) } else { self.confirmationContinuation = cont }
+                        }
+                    } onCancel: {
+                        Task { @MainActor in self.rejectPendingAction() }
+                    }
+                    trace.approval(approved)
+                    return approved
+                },
+                waitForGuideAdvance: { [weak self] in
+                    guard let self else { return }
+                    self.compact = false
+                    await withTaskCancellationHandler {
+                        await withCheckedContinuation { cont in
+                            if Task.isCancelled { cont.resume() } else { self.guideAdvanceContinuation = cont }
+                        }
+                    } onCancel: {
+                        Task { @MainActor in self.advanceGuideStep() }
+                    }
+                },
+                advanceGuide: { [weak self] in
+                    guard let self, self.activeTaskGeneration == generation else { return }
+                    self.advanceGuideStep()
+                }
+            )
+        )
     }
 
     func approvePendingAction() {
