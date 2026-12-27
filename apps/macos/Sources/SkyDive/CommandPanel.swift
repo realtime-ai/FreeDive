@@ -58,7 +58,7 @@ struct CommandPanel: View {
     private var baseSize: CGSize {
         if isCompactResultCapsule { return CGSize(width: 444, height: 52) }
         if session.compact { return CGSize(width: compactIslandWidth, height: 44) }
-        if session.showSettings { return CGSize(width: 560, height: 626) }
+        if session.showSettings { return CGSize(width: 560, height: 668) }
         let voiceBannerExtra: CGFloat = (voiceBannerText != nil) ? 54 : 0
         if st.phase == .confirming { return CGSize(width: 560, height: 446 + voiceBannerExtra) }
         if st.phase != .idle {
@@ -70,7 +70,8 @@ struct CommandPanel: View {
             if session.showHistory { h += 152 }
             return CGSize(width: 560, height: h)
         }
-        if showPermissionCard || showRestartBanner { return CGSize(width: 560, height: 432 + voiceBannerExtra) }
+        if showPermissionCard { return CGSize(width: 560, height: 478 + voiceBannerExtra) }
+        if showRestartBanner { return CGSize(width: 560, height: 432 + voiceBannerExtra) }
         return CGSize(width: 560, height: 336 + voiceBannerExtra)
     }
 
@@ -880,7 +881,7 @@ struct CommandPanel: View {
             .frame(height: 40)
             .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 12))
 
-            VStack(alignment: .leading, spacing: 6) {
+            VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 12) {
                     ForEach(PermissionNeed.allCases) { need in
                         permissionBadge(need, granted: session.isGranted(need))
@@ -889,12 +890,29 @@ struct CommandPanel: View {
                     Button("刷新状态") { session.refreshPermissions() }
                         .font(.caption)
                 }
-                if session.screenRecordingNeedsRestart {
-                    HStack(spacing: 6) {
-                        Image(systemName: "arrow.clockwise.circle.fill").foregroundStyle(.orange)
-                        Text("屏幕录制已授权，重启 OhMyDive 后生效").font(.caption).foregroundStyle(.secondary)
-                        Button("立即重启") { session.restartApp() }.font(.caption).buttonStyle(.link)
+                HStack(spacing: 8) {
+                    DraggableAppBadge(
+                        appURL: session.draggableAppURL,
+                        style: .compact,
+                        onDragStarted: { session.handlePermissionDragStarted() },
+                        onDragFinished: { session.handlePermissionDragEnded(succeeded: $0) },
+                        onTap: { session.handlePermissionTileTap() }
+                    )
+                    Button("访达显示") { session.revealAppInFinder() }
+                        .font(.caption)
+                        .buttonStyle(.link)
+                    Spacer(minLength: 4)
+                    if session.shouldOfferPostDragRestart {
+                        Button("重启生效") { session.restartApp() }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.mini)
                     }
+                }
+                if let hint = session.permissionDragHint {
+                    Text(hint)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
                 }
             }
             .padding(12)
@@ -1036,63 +1054,119 @@ struct CommandPanel: View {
     }
 
     private var permissionOnboardingCard: some View {
-        HStack(alignment: .top, spacing: 10) {
-            Image(systemName: showRestartBanner ? "checkmark.circle.fill" : "lock.shield.fill")
-                .font(.system(size: 15, weight: .semibold))
-                .foregroundStyle(showRestartBanner ? Color.green : Color.orange)
-                .padding(.top, 1)
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 6) {
-                    Text(permissionCardTitle).font(.callout.weight(.semibold))
-                    if !showRestartBanner {
-                        Text("\(session.grantedPermissionCount)/\(session.requiredPermissions.count)")
-                            .font(.caption2.monospacedDigit().weight(.semibold))
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 1)
-                            .background(.orange.opacity(0.15), in: Capsule())
-                            .foregroundStyle(.orange)
+        Group {
+            if showRestartBanner {
+                HStack(alignment: .center, spacing: 10) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(Color.green)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(permissionCardTitle).font(.callout.weight(.semibold))
+                        Text(permissionCardDetail)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                     }
-                }
-                Text(permissionCardDetail)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            Spacer(minLength: 4)
-            VStack(alignment: .trailing, spacing: 4) {
-                if showRestartBanner {
+                    Spacer(minLength: 4)
                     Button("立即重启") { session.restartApp() }
                         .buttonStyle(.borderedProminent)
                         .controlSize(.small)
-                } else if let need = session.missingPermissions.first {
-                    Button("授权\(need.title)") { session.requestPermission(need) }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.small)
                 }
-                Button("已授权？刷新") { session.refreshPermissions() }
-                    .font(.caption2)
-                    .buttonStyle(.link)
+                .padding(12)
+                .background(.green.opacity(0.09), in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 13, style: .continuous)
+                        .strokeBorder(.green.opacity(0.28))
+                )
+            } else {
+                HStack(alignment: .center, spacing: 12) {
+                    DraggableAppBadge(
+                        appURL: session.draggableAppURL,
+                        style: .card,
+                        onDragStarted: { session.handlePermissionDragStarted() },
+                        onDragFinished: { session.handlePermissionDragEnded(succeeded: $0) },
+                        onTap: { session.handlePermissionTileTap() }
+                    )
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 6) {
+                            Text(permissionCardTitle).font(.callout.weight(.semibold))
+                            Text("\(session.grantedPermissionCount)/\(session.requiredPermissions.count)")
+                                .font(.caption2.monospacedDigit().weight(.semibold))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 1)
+                                .background(.orange.opacity(0.15), in: Capsule())
+                                .foregroundStyle(.orange)
+                            Spacer(minLength: 4)
+                            Button { session.dismissPermissionReminder() } label: {
+                                Image(systemName: "xmark")
+                                    .font(.system(size: 10, weight: .bold))
+                                    .foregroundStyle(.secondary)
+                                    .frame(width: 18, height: 18)
+                            }
+                            .buttonStyle(.plain)
+                            .help("稍后再说")
+                        }
+
+                        Text("① 点下方打开系统设置  ② 按住左侧 OhMyDive 图标直接拖进列表")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+
+                        HStack(spacing: 7) {
+                            ForEach(session.requiredPermissions) { need in
+                                let granted = session.isGranted(need)
+                                if granted {
+                                    Label(need.title, systemImage: "checkmark.circle.fill")
+                                        .font(.caption.weight(.medium))
+                                        .foregroundStyle(.green)
+                                        .padding(.horizontal, 8)
+                                        .frame(height: 24)
+                                        .background(.green.opacity(0.12), in: Capsule())
+                                } else {
+                                    Button {
+                                        session.openPermissionSettings(need)
+                                    } label: {
+                                        Label("打开\(need.title)", systemImage: "arrow.up.forward.app")
+                                            .font(.caption.weight(.semibold))
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .tint(need == .screenRecording ? brandBlue : .orange)
+                                    .controlSize(.small)
+                                }
+                            }
+                            if session.shouldOfferPostDragRestart {
+                                Button("重启生效") { session.restartApp() }
+                                    .buttonStyle(.borderedProminent)
+                                    .tint(.green)
+                                    .controlSize(.small)
+                            }
+                            Spacer(minLength: 0)
+                            Button("刷新") { session.refreshPermissions() }
+                                .font(.caption2)
+                                .buttonStyle(.link)
+                        }
+
+                        if let hint = session.permissionDragHint {
+                            Text(hint)
+                                .font(.caption2)
+                                .foregroundStyle(brandBlue)
+                                .lineLimit(1)
+                        }
+                    }
+                }
+                .padding(11)
+                .background(.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 13, style: .continuous)
+                        .strokeBorder(.orange.opacity(0.25))
+                )
             }
-            Button { session.dismissPermissionReminder() } label: {
-                Image(systemName: "xmark")
-                    .font(.system(size: 10, weight: .bold))
-                    .foregroundStyle(.secondary)
-                    .frame(width: 18, height: 18)
-            }
-            .buttonStyle(.plain)
-            .help("稍后再说")
         }
-        .padding(11)
-        .background(.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 13, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 13, style: .continuous)
-                .strokeBorder(.orange.opacity(0.25))
-        )
     }
 
     private var permissionCardTitle: String {
         if showRestartBanner { return "屏幕录制已授权，重启后生效" }
-        return session.mode == .act ? "完成授权即可使用「帮我执行」" : "完成授权即可使用「屏幕指引」"
+        return session.mode == .act ? "拖拽授权即可开启「帮我执行」" : "拖拽授权即可开启「屏幕指引」"
     }
 
     private var permissionCardDetail: String {

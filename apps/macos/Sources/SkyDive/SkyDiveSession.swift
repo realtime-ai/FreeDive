@@ -25,8 +25,9 @@ enum PermissionNeed: String, CaseIterable, Identifiable {
     }
 
     var settingsURL: URL? {
-        let anchor = self == .accessibility ? "Privacy_Accessibility" : "Privacy_ScreenCapture"
-        return URL(string: "x-apple.systempreferences:com.apple.preference.security?\(anchor)")
+        self == .accessibility
+            ? PermissionBundleResolver.accessibilitySettingsURL
+            : PermissionBundleResolver.screenRecordingSettingsURL
     }
 }
 
@@ -75,13 +76,27 @@ final class SkyDiveSession: ObservableObject {
     @Published var captureScope: CaptureScope = .auto
     private(set) var lastExternalPID: pid_t?
 
-    // Permissions (managed inline in panel settings + lightweight onboarding card)
+    // Permissions (managed inline in panel settings + drag-to-authorize onboarding card)
     @Published var accessibilityTrusted = AXIsProcessTrusted()
     @Published var screenRecordingAllowed = CGPreflightScreenCaptureAccess()
     @Published var permissionReminderDismissed = false
     @Published var screenRecordingNeedsRestart = false
+    @Published var draggedAppForPermission = false
+    @Published var permissionDragHint: String?
     private var permissionWatch: Task<Void, Never>?
     private var lastMissingPermissions: Set<PermissionNeed> = []
+
+    var draggableAppURL: URL? {
+        PermissionBundleResolver.resolveAppBundleURL()
+    }
+
+    var shouldOfferPostDragRestart: Bool {
+        PermissionBundleResolver.shouldOfferPostDragRestart(
+            screenRecordingGranted: screenRecordingAllowed,
+            screenRecordingNeedsRestart: screenRecordingNeedsRestart,
+            didDragApp: draggedAppForPermission
+        )
+    }
 
     // Task state & multi-turn session
     @Published var state = TaskSessionState()
@@ -537,23 +552,53 @@ final class SkyDiveSession: ObservableObject {
         }
         lastMissingPermissions = missing
         if missing.isEmpty {
+            permissionDragHint = nil
             stopPermissionWatch()
         }
     }
 
-    func requestPermission(_ need: PermissionNeed) {
-        switch need {
-        case .accessibility:
-            let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true]
-            accessibilityTrusted = AXIsProcessTrustedWithOptions(options as CFDictionary)
-        case .screenRecording:
-            screenRecordingAllowed = CGRequestScreenCaptureAccess()
-        }
-        refreshPermissions()
+    func openPermissionSettings(_ need: PermissionNeed) {
         if let url = need.settingsURL {
             NSWorkspace.shared.open(url)
         }
+        permissionDragHint = "已打开「\(need.title)」设置，按住左侧图标直接拖进列表即可"
+        refreshPermissions()
         startPermissionWatch()
+    }
+
+    func requestPermission(_ need: PermissionNeed) {
+        openPermissionSettings(need)
+    }
+
+    func handlePermissionDragStarted() {
+        permissionDragHint = "松手放入「系统设置」列表即可添加授权"
+        startPermissionWatch()
+    }
+
+    func handlePermissionDragEnded(succeeded: Bool) {
+        refreshPermissions()
+        startPermissionWatch()
+        if !screenRecordingAllowed {
+            draggedAppForPermission = true
+            permissionDragHint = "拖入「屏幕与系统音频录制」后，点击「重启生效」即可完成授权"
+        } else if !accessibilityTrusted {
+            permissionDragHint = "已拖入系统设置，正在自动检测辅助功能授权状态…"
+        } else {
+            permissionDragHint = nil
+        }
+    }
+
+    func handlePermissionTileTap() {
+        let preferred: PermissionNeed = !screenRecordingAllowed ? .screenRecording : (missingPermissions.first ?? .screenRecording)
+        openPermissionSettings(preferred)
+    }
+
+    func revealAppInFinder() {
+        if let url = draggableAppURL {
+            NSWorkspace.shared.activateFileViewerSelecting([url])
+        } else {
+            NSWorkspace.shared.open(URL(fileURLWithPath: "/Applications"))
+        }
     }
 
     func dismissPermissionReminder() {
