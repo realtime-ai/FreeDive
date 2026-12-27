@@ -10,9 +10,8 @@
 namespace ohmydive::hid {
 
 constexpr uint8_t kReportIdTouch    = 1; // Usage Page 0x0D (Absolute Multi-Touch Digitizer)
-constexpr uint8_t kReportIdKeyboard = 2; // Usage Page 0x07 (Standard Boot Keyboard + Cmd)
+constexpr uint8_t kReportIdKeyboard = 2; // Usage Page 0x07 (Standard Keyboard + Cmd)
 constexpr uint8_t kReportIdConsumer = 3; // Usage Page 0x0C (AC Home / Volume / Media)
-constexpr uint8_t kReportIdUnicode  = 4; // Usage Page 0x10 (UTF-16LE Unicode Direct Input)
 constexpr uint8_t kReportIdMouse    = 5; // Usage Page 0x01 (Relative Mouse Fallback)
 
 constexpr uint16_t kMaxLogicalCoord = 32767;
@@ -29,12 +28,15 @@ constexpr uint16_t kConsumerVolumeUp   = 0x00E9;
 constexpr uint16_t kConsumerVolumeDown = 0x00EA;
 constexpr uint16_t kConsumerPlayPause  = 0x00CD;
 
-/// 标准 BLE HOGP 复合 Report Map（免 MFi，原生兼容 iOS）：
-/// - Report 1: Digitizer Touch Screen (0x0D) — 0..32767 绝对坐标（配合 iOS 辅助功能 缩放=1×）
-/// - Report 2: Keyboard (0x07) — Cmd+Space 切 App、Cmd+V、回车、ASCII 输入
-/// - Report 3: Consumer Control (0x0C) — AC Home 回桌面、音量、媒体
-/// - Report 4: Unicode (0x10) — UTF-16LE 直接输入中文与 Emoji
-/// - Report 5: Relative Mouse (0x01) — AssistiveTouch 鼠标兜底模式
+/// Strict iOS-compatible BLE HOGP Composite Report Map (no MFi required):
+/// - Report 1: Digitizer Touch Screen (0x0D) — 0..32767 absolute coordinates (iOS Accessibility Zoom 1x)
+/// - Report 2: Keyboard (0x07) — Cmd+Space Spotlight, Cmd+V paste, Enter, ASCII typing
+/// - Report 3: Consumer Control (0x0C) — AC Home, Volume, Media
+/// - Report 5: Relative Mouse (0x01) — AssistiveTouch mouse fallback
+///
+/// NOTE: Every Application Collection declares a unique non-zero Report ID, explicit
+/// Logical/Physical bounds, and valid Usage Min/Max on every Array item so Apple's
+/// IOHIDDescriptorParser accepts the entire Report Map cleanly.
 inline constexpr uint8_t kCompositeReportMap[] = {
     // ===== Report ID 1: Touch Screen Digitizer (7 bytes) =====
     0x05, 0x0D,       // Usage Page (Digitizer)
@@ -47,6 +49,8 @@ inline constexpr uint8_t kCompositeReportMap[] = {
     0x09, 0x32,       //     Usage (In Range)
     0x15, 0x00,       //     Logical Minimum (0)
     0x25, 0x01,       //     Logical Maximum (1)
+    0x35, 0x00,       //     Physical Minimum (0)
+    0x45, 0x01,       //     Physical Maximum (1)
     0x75, 0x01,       //     Report Size (1)
     0x95, 0x02,       //     Report Count (2)
     0x81, 0x02,       //     Input (Data, Var, Abs)
@@ -54,15 +58,20 @@ inline constexpr uint8_t kCompositeReportMap[] = {
     0x95, 0x01,       //     Report Count (1)
     0x81, 0x03,       //     Input (Const, Var, Abs)
     0x09, 0x51,       //     Usage (Contact Identifier)
+    0x15, 0x00,       //     Logical Minimum (0)
+    0x25, 0x05,       //     Logical Maximum (5)
+    0x35, 0x00,       //     Physical Minimum (0)
+    0x45, 0x05,       //     Physical Maximum (5)
     0x75, 0x08,       //     Report Size (8)
     0x95, 0x01,       //     Report Count (1)
-    0x25, 0x05,       //     Logical Maximum (5)
     0x81, 0x02,       //     Input (Data, Var, Abs)
     0x05, 0x01,       //     Usage Page (Generic Desktop)
     0x09, 0x30,       //     Usage (X)
     0x09, 0x31,       //     Usage (Y)
     0x16, 0x00, 0x00, //     Logical Minimum (0)
     0x26, 0xFF, 0x7F, //     Logical Maximum (32767)
+    0x36, 0x00, 0x00, //     Physical Minimum (0)
+    0x46, 0xFF, 0x7F, //     Physical Maximum (32767)
     0x75, 0x10,       //     Report Size (16)
     0x95, 0x02,       //     Report Count (2)
     0x81, 0x02,       //     Input (Data, Var, Abs)
@@ -71,6 +80,8 @@ inline constexpr uint8_t kCompositeReportMap[] = {
     0x09, 0x54,       //   Usage (Contact Count)
     0x15, 0x00,       //   Logical Minimum (0)
     0x25, 0x05,       //   Logical Maximum (5)
+    0x35, 0x00,       //   Physical Minimum (0)
+    0x45, 0x05,       //   Physical Maximum (5)
     0x75, 0x08,       //   Report Size (8)
     0x95, 0x01,       //   Report Count (1)
     0x81, 0x02,       //   Input (Data, Var, Abs)
@@ -111,18 +122,6 @@ inline constexpr uint8_t kCompositeReportMap[] = {
     0x26, 0xFF, 0x03, //   Logical Maximum (1023)
     0x19, 0x00,       //   Usage Minimum (0)
     0x2A, 0xFF, 0x03, //   Usage Maximum (1023)
-    0x75, 0x10,       //   Report Size (16)
-    0x95, 0x01,       //   Report Count (1)
-    0x81, 0x00,       //   Input (Data, Array)
-    0xC0,             // End Collection
-
-    // ===== Report ID 4: Unicode Direct Input (2 bytes UTF-16LE) =====
-    0x05, 0x10,       // Usage Page (Unicode)
-    0x09, 0x01,       // Usage (Unicode)
-    0xA1, 0x01,       // Collection (Application)
-    0x85, kReportIdUnicode,
-    0x15, 0x00,       //   Logical Minimum (0)
-    0x27, 0xFF, 0xFF, 0x00, 0x00, // Logical Maximum (65535)
     0x75, 0x10,       //   Report Size (16)
     0x95, 0x01,       //   Report Count (1)
     0x81, 0x00,       //   Input (Data, Array)
@@ -228,6 +227,55 @@ inline bool lookup_key_name(const std::string& raw, uint8_t& modifier_bit, uint8
         if (c == '0') { keycode = 0x27; return true; }
     }
     return false;
+}
+
+/// 将可打印 ASCII 字符映射为标准 US 键盘 HID 修饰键与键码（用于 Report ID 2 键盘直打）
+inline bool lookup_ascii_key(char c, uint8_t& modifier_bit, uint8_t& keycode)
+{
+    modifier_bit = 0;
+    keycode = 0;
+    if (c >= 'a' && c <= 'z') { keycode = static_cast<uint8_t>(0x04 + (c - 'a')); return true; }
+    if (c >= 'A' && c <= 'Z') { modifier_bit = kModLeftShift; keycode = static_cast<uint8_t>(0x04 + (c - 'A')); return true; }
+    if (c >= '1' && c <= '9') { keycode = static_cast<uint8_t>(0x1E + (c - '1')); return true; }
+    if (c == '0') { keycode = 0x27; return true; }
+    switch (c) {
+    case '\n': keycode = 0x28; return true;
+    case '\t': keycode = 0x2B; return true;
+    case ' ':  keycode = 0x2C; return true;
+    case '-':  keycode = 0x2D; return true;
+    case '_':  modifier_bit = kModLeftShift; keycode = 0x2D; return true;
+    case '=':  keycode = 0x2E; return true;
+    case '+':  modifier_bit = kModLeftShift; keycode = 0x2E; return true;
+    case '[':  keycode = 0x2F; return true;
+    case '{':  modifier_bit = kModLeftShift; keycode = 0x2F; return true;
+    case ']':  keycode = 0x30; return true;
+    case '}':  modifier_bit = kModLeftShift; keycode = 0x30; return true;
+    case '\\': keycode = 0x31; return true;
+    case '|':  modifier_bit = kModLeftShift; keycode = 0x31; return true;
+    case ';':  keycode = 0x33; return true;
+    case ':':  modifier_bit = kModLeftShift; keycode = 0x33; return true;
+    case '\'': keycode = 0x34; return true;
+    case '"':  modifier_bit = kModLeftShift; keycode = 0x34; return true;
+    case '`':  keycode = 0x35; return true;
+    case '~':  modifier_bit = kModLeftShift; keycode = 0x35; return true;
+    case ',':  keycode = 0x36; return true;
+    case '<':  modifier_bit = kModLeftShift; keycode = 0x36; return true;
+    case '.':  keycode = 0x37; return true;
+    case '>':  modifier_bit = kModLeftShift; keycode = 0x37; return true;
+    case '/':  keycode = 0x38; return true;
+    case '?':  modifier_bit = kModLeftShift; keycode = 0x38; return true;
+    case '!':  modifier_bit = kModLeftShift; keycode = 0x1E; return true;
+    case '@':  modifier_bit = kModLeftShift; keycode = 0x1F; return true;
+    case '#':  modifier_bit = kModLeftShift; keycode = 0x20; return true;
+    case '$':  modifier_bit = kModLeftShift; keycode = 0x21; return true;
+    case '%':  modifier_bit = kModLeftShift; keycode = 0x22; return true;
+    case '^':  modifier_bit = kModLeftShift; keycode = 0x23; return true;
+    case '&':  modifier_bit = kModLeftShift; keycode = 0x24; return true;
+    case '*':  modifier_bit = kModLeftShift; keycode = 0x25; return true;
+    case '(':  modifier_bit = kModLeftShift; keycode = 0x26; return true;
+    case ')':  modifier_bit = kModLeftShift; keycode = 0x27; return true;
+    default: return false;
+    }
 }
 
 /// 将 UTF-8 字符串编码为 UTF-16LE 码元序列（支持中英文与代理对 Emoji）

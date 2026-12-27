@@ -10,6 +10,10 @@ struct Status {
     bool connected = false;
     bool encrypted = false;
     bool hid_ready = false;
+    bool sub_touch = false;
+    bool sub_kbd = false;
+    bool sub_consumer = false;
+    bool sub_mouse = false;
     bool gatt_subscribed = false;
     bool emergency_stopped = false;
     uint32_t actions_sent = 0;
