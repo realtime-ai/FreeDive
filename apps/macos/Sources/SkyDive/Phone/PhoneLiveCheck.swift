@@ -90,6 +90,13 @@ enum PhoneLiveCheck {
                 print("PHONE_CHECK paste_alert_auto_allowed=\(autoAllowedPaste)")
                 try? await Task.sleep(for: .milliseconds(600))
                 let typedOCR = try await phone.frames.latest?.words()
+                if !autoAllowedPaste, let typedOCR {
+                    let pasteHints = typedOCR.lines.filter { line in
+                        let lower = line.text.lowercased()
+                        return lower.contains("粘贴") || lower.contains("paste") || lower.contains("允许") || lower.contains("allow")
+                    }.map { String(format: "%@ @(%.2f,%.2f)", $0.text, $0.center.x, $0.center.y) }
+                    print("PHONE_CHECK paste_dialog_lines=\(pasteHints)")
+                }
                 let sawTyped = typedOCR?.lines.contains { $0.text.localizedCaseInsensitiveContains("ohmydive") } ?? false
                 print("PHONE_CHECK text_inject_ocr_seen=\(sawTyped) lines=\(typedOCR?.lines.count ?? 0)")
 

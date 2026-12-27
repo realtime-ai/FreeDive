@@ -56,11 +56,11 @@ public struct PhoneCaptureMachine: Equatable {
     private enum Phase: Equatable {
         case idle
         case authorizing
-        case discovering(until: TimeInterval, rested: Bool)
-        case resting(until: TimeInterval)
-        case starting(until: TimeInterval, gap: Gap?)
+        case discovering(until: TimeInterval, restarted: Bool, serviceRested: Bool)
+        case resting(until: TimeInterval, restarted: Bool, serviceRested: Bool)
+        case starting(until: TimeInterval, gap: Gap?, restarted: Bool, serviceRested: Bool)
         case live(width: Int, height: Int)
-        case faulted(message: String, until: TimeInterval)
+        case faulted(message: String, until: TimeInterval, restarted: Bool, serviceRested: Bool)
         case reconnecting(until: TimeInterval)
         case failed
     }
@@ -72,9 +72,9 @@ public struct PhoneCaptureMachine: Equatable {
     public var nextDeadline: TimeInterval? {
         switch phase {
         case .idle, .authorizing, .live, .failed: return nil
-        case .discovering(let until, _), .resting(let until), .faulted(_, let until), .reconnecting(let until):
+        case .discovering(let until, _, _), .resting(let until, _, _), .faulted(_, let until, _, _), .reconnecting(let until):
             return until
-        case .starting(let until, let gap): return min(until, gap.map { $0.since + Self.startGap } ?? until)
+        case .starting(let until, let gap, _, _): return min(until, gap.map { $0.since + Self.startGap } ?? until)
         }
     }
 
@@ -111,50 +111,67 @@ public struct PhoneCaptureMachine: Equatable {
         return teardown + [.report(.failed(failure))]
     }
 
+    /// Always withdraws screen-capture opt-in whenever tearing down an active discovery/session so macOS's
+    /// `iOSScreenCaptureAssistant` cleanly exits instead of staying wedged on stale `'!dev'` handles.
     private var teardown: [Effect] {
-        phase == .idle || phase == .failed ? [] : [.stopSession, .stopDiscovery]
+        switch phase {
+        case .idle, .failed:
+            return []
+        case .authorizing, .resting:
+            return [.stopSession, .stopDiscovery]
+        case .discovering, .starting, .live, .faulted, .reconnecting:
+            return [.stopSession, .stopDiscovery, .withdraw]
+        }
     }
 
     private mutating func permission(_ failure: PhoneCaptureFailure?, _ now: TimeInterval) -> [Effect] {
         guard phase == .authorizing else { return [] }
         if let failure { return fail(failure) }
-        phase = .discovering(until: now + Self.discoveryTimeout, rested: false)
+        phase = .discovering(until: now + Self.discoveryTimeout, restarted: false, serviceRested: false)
         return [.discover]
     }
 
     private mutating func serviceSilent(_ now: TimeInterval) -> [Effect] {
-        guard case .discovering(_, let rested) = phase else { return [] }
-        if rested { return notFound() }
-        phase = .resting(until: now + Self.serviceRest)
-        return [.withdraw]
+        guard case .discovering(_, let restarted, let serviceRested) = phase else { return [] }
+        if serviceRested { return notFound() }
+        let teardown = teardown
+        phase = .resting(until: now + Self.serviceRest, restarted: restarted, serviceRested: true)
+        return teardown
     }
 
-    private mutating func nothingFound(rested: Bool, _ now: TimeInterval) -> [Effect] {
-        if rested { return notFound() }
-        phase = .resting(until: now + Self.serviceRestart)
-        return [.withdraw]
+    private mutating func nothingFound(restarted: Bool, serviceRested: Bool, _ now: TimeInterval) -> [Effect] {
+        if restarted { return notFound() }
+        let teardown = teardown
+        phase = .resting(until: now + Self.serviceRestart, restarted: true, serviceRested: serviceRested)
+        return teardown
     }
 
-    /// Withdraws, so that the next `start` gets a new service too.
+    /// Withdraws via `teardown`, so that the next `start` gets a fresh `iOSScreenCaptureAssistant`.
     private mutating func notFound() -> [Effect] {
-        [.withdraw] + fail(.deviceNotFound)
+        fail(.deviceNotFound)
     }
 
-    private mutating func discoverAgain(_ now: TimeInterval) -> [Effect] {
-        phase = .discovering(until: now + Self.discoveryTimeout, rested: true)
+    private mutating func resetServiceAndRetry(serviceRested: Bool, _ now: TimeInterval) -> [Effect] {
+        let teardown = teardown
+        phase = .resting(until: now + Self.serviceRestart, restarted: true, serviceRested: serviceRested)
+        return teardown
+    }
+
+    private mutating func discoverAgain(restarted: Bool, serviceRested: Bool, _ now: TimeInterval) -> [Effect] {
+        phase = .discovering(until: now + Self.discoveryTimeout, restarted: restarted, serviceRested: serviceRested)
         return [.discover]
     }
 
     private mutating func appeared(_ now: TimeInterval) -> [Effect] {
         switch phase {
-        case .discovering:
-            phase = .starting(until: now + Self.firstFrameTimeout, gap: nil)
+        case .discovering(_, let restarted, let serviceRested):
+            phase = .starting(until: now + Self.firstFrameTimeout, gap: nil, restarted: restarted, serviceRested: serviceRested)
             return [.report(.starting), .startSession]
-        case .starting(let until, .some(let gap)) where !gap.over:
-            phase = .starting(until: until, gap: Gap(since: now, over: true))
+        case .starting(let until, .some(let gap), let restarted, let serviceRested) where !gap.over:
+            phase = .starting(until: until, gap: Gap(since: now, over: true), restarted: restarted, serviceRested: serviceRested)
             return []
         case .reconnecting:
-            phase = .starting(until: now + Self.firstFrameTimeout, gap: nil)
+            phase = .starting(until: now + Self.firstFrameTimeout, gap: nil, restarted: false, serviceRested: false)
             return [.startSession]
         default:
             return []
@@ -163,8 +180,8 @@ public struct PhoneCaptureMachine: Equatable {
 
     private mutating func disappeared(_ now: TimeInterval) -> [Effect] {
         switch phase {
-        case .starting(let until, let gap) where gap?.over ?? true:
-            phase = .starting(until: until, gap: Gap(since: now))
+        case .starting(let until, let gap, let restarted, let serviceRested) where gap?.over ?? true:
+            phase = .starting(until: until, gap: Gap(since: now), restarted: restarted, serviceRested: serviceRested)
             return []
         case .live, .faulted:
             return reconnect(since: now)
@@ -179,8 +196,8 @@ public struct PhoneCaptureMachine: Equatable {
     }
 
     /// The session did not survive the gap. The deadline stays, so this cannot go on forever.
-    private mutating func restart(until: TimeInterval) -> [Effect] {
-        phase = .starting(until: until, gap: nil)
+    private mutating func restart(until: TimeInterval, restarted: Bool, serviceRested: Bool) -> [Effect] {
+        phase = .starting(until: until, gap: nil, restarted: restarted, serviceRested: serviceRested)
         return [.startSession]
     }
 
@@ -198,12 +215,15 @@ public struct PhoneCaptureMachine: Equatable {
 
     private mutating func sessionError(_ message: String, _ now: TimeInterval) -> [Effect] {
         switch phase {
-        case .starting(_, .some(let gap)) where !gap.over:
+        case .starting(_, .some(let gap), _, _) where !gap.over:
             return reconnect(since: gap.since)
-        case .starting(let until, .some):
-            return restart(until: until)
-        case .starting, .live:
-            phase = .faulted(message: message, until: now + Self.errorGrace)
+        case .starting(let until, .some, let restarted, let serviceRested):
+            return restart(until: until, restarted: restarted, serviceRested: serviceRested)
+        case .starting(_, nil, let restarted, let serviceRested):
+            phase = .faulted(message: message, until: now + Self.errorGrace, restarted: restarted, serviceRested: serviceRested)
+            return []
+        case .live:
+            phase = .faulted(message: message, until: now + Self.errorGrace, restarted: false, serviceRested: false)
             return []
         default:
             return []
@@ -213,14 +233,24 @@ public struct PhoneCaptureMachine: Equatable {
     private mutating func tick(_ now: TimeInterval) -> [Effect] {
         guard let deadline = nextDeadline, now >= deadline else { return [] }
         switch phase {
-        case .discovering(_, let rested): return nothingFound(rested: rested, now)
-        case .reconnecting: return notFound()
-        case .resting: return discoverAgain(now)
-        case .faulted(let message, _): return fail(.session(message))
-        case .starting(_, .some(let gap)) where !gap.over: return reconnect(since: gap.since)
-        case .starting(let until, .some) where now < until: return restart(until: until)
-        case .starting: return fail(.session("no picture within \(Int(Self.firstFrameTimeout)) s"))
-        case .idle, .authorizing, .live, .failed: return []
+        case .discovering(_, let restarted, let serviceRested):
+            return nothingFound(restarted: restarted, serviceRested: serviceRested, now)
+        case .reconnecting:
+            return notFound()
+        case .resting(_, let restarted, let serviceRested):
+            return discoverAgain(restarted: restarted, serviceRested: serviceRested, now)
+        case .faulted(let message, _, let restarted, let serviceRested):
+            if !restarted { return resetServiceAndRetry(serviceRested: serviceRested, now) }
+            return fail(.session(message))
+        case .starting(_, .some(let gap), _, _) where !gap.over:
+            return reconnect(since: gap.since)
+        case .starting(let until, .some, let restarted, let serviceRested) where now < until:
+            return restart(until: until, restarted: restarted, serviceRested: serviceRested)
+        case .starting(_, _, let restarted, let serviceRested):
+            if !restarted { return resetServiceAndRetry(serviceRested: serviceRested, now) }
+            return fail(.session("no picture within \(Int(Self.firstFrameTimeout)) s"))
+        case .idle, .authorizing, .live, .failed:
+            return []
         }
     }
 }

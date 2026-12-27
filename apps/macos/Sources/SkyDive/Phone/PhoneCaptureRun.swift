@@ -116,6 +116,11 @@ final class PhoneCaptureRun: NSObject, AVCaptureVideoDataOutputSampleBufferDeleg
     }
 
     static func message(_ error: NSError?) -> String {
-        error.map { "\($0.domain) \($0.code): \($0.localizedDescription)" } ?? "unknown capture error"
+        guard let error else { return "unknown capture error" }
+        var text = "\(error.domain) \(error.code): \(error.localizedDescription)"
+        if let underlying = error.userInfo[NSUnderlyingErrorKey] as? NSError {
+            text += " [\(underlying.domain) \(underlying.code)]"
+        }
+        return text
     }
 }

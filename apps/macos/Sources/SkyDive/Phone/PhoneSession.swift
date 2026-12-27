@@ -46,6 +46,7 @@ final class PhoneSession: ObservableObject {
     private let frameOpening = OSAllocatedUnfairLock<Int?>(initialState: nil)
     private var helper: PhoneHelperClient?
     private var capture: PhoneCapture?
+    private var pendingCaptureStop: Task<Void, Never>?
     private var devices: [PhoneDevice] = []
 
     /// Of the last installation, for another try.
@@ -104,7 +105,17 @@ final class PhoneSession: ObservableObject {
         helper = nil
         let capture = capture
         self.capture = nil
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { capture?.stop() }
+        if let capture {
+            let previousStop = pendingCaptureStop
+            pendingCaptureStop = Task { @MainActor [weak self] in
+                await previousStop?.value
+                try? await Task.sleep(for: .milliseconds(500))
+                await withCheckedContinuation { cont in
+                    capture.stop { cont.resume() }
+                }
+                self?.pendingCaptureStop = nil
+            }
+        }
         frames.clear()
         frameSize = nil
         devices = []
@@ -226,15 +237,30 @@ final class PhoneSession: ObservableObject {
 
     // MARK: Picture
 
-    private func startCapture() {
-        guard isOpen, status.mayCapture, captureIsOver, let device = status.device else { return }
-        // The person has to do something about these first, or the phone has to come back.
-        if status.capture == .failed(.cameraDenied) || status.capture == .failed(.cameraRestricted) { return }
+    private func openCapture(_ device: PhoneDevice) {
         let capture = capture ?? makeCapture()
         self.capture = capture
         status.capture = .waitingForDevice
         let hasNamesake = devices.contains { $0.id != device.id && $0.name == device.name }
         capture.start(deviceID: device.id, name: hasNamesake ? nil : device.name)
+    }
+
+    private func startCapture() {
+        guard isOpen, status.mayCapture, captureIsOver, let device = status.device else { return }
+        // The person has to do something about these first, or the phone has to come back.
+        if status.capture == .failed(.cameraDenied) || status.capture == .failed(.cameraRestricted) { return }
+        if let pending = pendingCaptureStop {
+            // Wait for the previous capture's delayed stop/withdraw to finish before starting a new one so
+            // global `kCMIOHardwarePropertyAllowScreenCaptureDevices` toggles never collide.
+            let opening = opening
+            Task { @MainActor [weak self] in
+                await pending.value
+                guard let self, self.isOpen, self.opening == opening, self.captureIsOver else { return }
+                self.openCapture(device)
+            }
+            return
+        }
+        openCapture(device)
     }
 
     private func makeCapture() -> PhoneCapture {

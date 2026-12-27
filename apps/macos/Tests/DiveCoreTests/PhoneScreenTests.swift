@@ -208,4 +208,38 @@ struct PhoneScreenTests {
         ])
         #expect(PhonePasteAlert.allowButton(in: strayPasteWords) == nil)
     }
+
+    @Test func testStopAndSessionFailuresWithdrawCaptureServiceAndAutoResetOnce() {
+        // 1. Closing while live withdraws CoreMediaIO opt-in so iOSScreenCaptureAssistant exits cleanly.
+        var liveMachine = live()
+        let stopEffects = liveMachine.handle(.stop, now: 10)
+        #expect(stopEffects == [.stopSession, .stopDiscovery, .withdraw, .report(.idle)])
+
+        // 2. A session error (-11800 '!dev') during starting auto-resets the capture service once instead of wedging.
+        var machine = PhoneCaptureMachine()
+        _ = machine.handle(.start, now: 0)
+        _ = machine.handle(.permission(nil), now: 0)
+        _ = machine.handle(.present(true), now: 1)
+        #expect(machine.handle(.sessionError("AVFoundationErrorDomain -11800"), now: 2) == [])
+        // After errorGrace (1 s): tears down & withdraws, then rests before rediscovering fresh.
+        let resetEffects = machine.handle(.tick, now: 3)
+        #expect(resetEffects == [.stopSession, .stopDiscovery, .withdraw])
+        #expect(machine.nextDeadline == 4)
+        #expect(machine.handle(.tick, now: 4) == [.discover])
+        #expect(machine.handle(.present(true), now: 5) == [.report(.starting), .startSession])
+        #expect(machine.handle(.frame(width: 1290, height: 2796), now: 6) == [.report(.live(width: 1290, height: 2796))])
+
+        // 3. If a second session error still occurs after reset, final failure STILL withdraws so Retry starts fresh.
+        var failing = PhoneCaptureMachine()
+        _ = failing.handle(.start, now: 0)
+        _ = failing.handle(.permission(nil), now: 0)
+        _ = failing.handle(.present(true), now: 1)
+        // First-frame timeout (10 s) triggers one automatic withdraw + restart.
+        #expect(failing.handle(.tick, now: 11) == [.stopSession, .stopDiscovery, .withdraw])
+        #expect(failing.handle(.tick, now: 12) == [.discover])
+        _ = failing.handle(.present(true), now: 13)
+        _ = failing.handle(.sessionError("AVFoundationErrorDomain -11800"), now: 14)
+        let finalEffects = failing.handle(.tick, now: 15)
+        #expect(finalEffects == [.stopSession, .stopDiscovery, .withdraw, .report(.failed(.session("AVFoundationErrorDomain -11800")))])
+    }
 }
