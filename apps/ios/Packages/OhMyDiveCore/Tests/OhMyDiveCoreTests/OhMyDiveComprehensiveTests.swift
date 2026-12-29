@@ -851,4 +851,68 @@ struct OhMyDiveComprehensiveTests {
         #expect((await actuator.actions).isEmpty)
         #expect(store.hasLiveScreenFrame == false)
     }
+
+    // MARK: - Review Round 3 Capture Provenance & Frame-Bound OCR Regression Suite
+
+    private struct EmptyOCRRecognizer: ScreenTextRecognizing {
+        func recognizeText(inJPEG jpegData: Data) async -> [ScreenOCRLine] { [] }
+    }
+
+    @Test("Provenance #1: 切换屏幕共享源后首帧到达前立即清空旧画面并禁止硬件点击")
+    @MainActor
+    func provenance1ChangingCaptureSourceClearsPriorFrame() async {
+        let actuator = MockHardwareActuator(connected: true, simulatedLatencyMs: 0)
+        let planner = RecordingRemotePlanner(label: "Fixture")
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ohmydive-p1-\(UUID().uuidString)")
+        let store = DiveSessionStore(
+            actuator: actuator,
+            bridge: AppGroupBridge(directory: dir),
+            planner: planner,
+            textRecognizer: EmptyOCRRecognizer()
+        )
+        store.mode = .hardware
+
+        let firstEpoch = store.beginScreenShareEpoch()
+        store.startScreenShareSession()
+        store.recordCapturedFrame(sent: true, width: 540, height: 1170, jpegData: Data([1]), frameHash: 1, shareEpoch: firstEpoch)
+        #expect(store.hasLiveScreenFrame == true)
+
+        // 切换共享源开启新代次，尚未收到新帧
+        _ = store.beginScreenShareEpoch()
+        store.startScreenShareSession()
+        // 旧代次迟到帧也必须被丢弃
+        store.recordCapturedFrame(sent: true, width: 540, height: 1170, jpegData: Data([9]), frameHash: 9, shareEpoch: firstEpoch)
+
+        await store.submitUserPrompt("Start after replacing capture source")
+        let input = await planner.lastInput
+        #expect(input?.screenJPEG == nil)
+        #expect(input?.screenLines.isEmpty == true)
+        #expect((await actuator.recordedReceipts()).isEmpty)
+    }
+
+    @Test("Provenance #2: 换帧后旧页 OCR 立即失效，绝不与新截图混发给规划器")
+    @MainActor
+    func provenance2FrameChangeInvalidatesPriorOCR() async {
+        let planner = RecordingRemotePlanner(label: "Read")
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ohmydive-p2-\(UUID().uuidString)")
+        let store = DiveSessionStore(
+            bridge: AppGroupBridge(directory: dir),
+            planner: planner,
+            textRecognizer: EmptyOCRRecognizer()
+        )
+        let epoch = store.beginScreenShareEpoch()
+        store.startScreenShareSession()
+        store.recordCapturedFrame(sent: true, width: 540, height: 1170, jpegData: Data([1]), frameHash: 1, shareEpoch: epoch)
+        store.updateScreenOCR([ScreenOCRLine(text: "previous page", box: ScreenNormRect(x: 0, y: 0, width: 0.2, height: 0.1))])
+        #expect(store.activeFrameScreenText.map(\.text) == ["previous page"])
+
+        // 到达第 2 帧 -> 旧页 OCR 立即作废
+        store.recordCapturedFrame(sent: true, width: 540, height: 1170, jpegData: Data([2]), frameHash: 2, shareEpoch: epoch)
+        await store.submitUserPrompt("Read new page")
+
+        let input = await planner.lastInput
+        #expect(input?.screenJPEG == Data([2]))
+        #expect(input?.screenLines.isEmpty == true)
+        #expect(store.latestScreenText.isEmpty)
+    }
 }

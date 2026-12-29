@@ -63,9 +63,10 @@ final class InProcessScreenCaptureManager: NSObject {
 
         let uploadEndpoint: URL? = store.cloudConfig.uploadFramesToCloud ? store.cloudConfig.endpoint : nil
         let epoch = store.beginScreenShareEpoch()
-        processor.activate(epoch: epoch, uploadEndpoint: uploadEndpoint)
 
         let newStream = SCStream(filter: filter, configuration: config, delegate: self)
+        let streamID = ObjectIdentifier(newStream)
+        processor.activate(epoch: epoch, streamID: streamID, uploadEndpoint: uploadEndpoint)
         do {
             try newStream.addStreamOutput(self, type: .screen, sampleHandlerQueue: sampleQueue)
             self.stream = newStream
@@ -73,10 +74,12 @@ final class InProcessScreenCaptureManager: NSObject {
                 do {
                     try await newStream.startCapture()
                     await MainActor.run {
+                        guard self.stream === newStream, self.store.screenShareEpoch == epoch else { return }
                         self.store.startScreenShareSession()
                     }
                 } catch {
                     await MainActor.run {
+                        guard self.stream === newStream else { return }
                         self.processor.invalidate()
                         self.stream = nil
                         self.store.statusBanner = "启动 ScreenCaptureKit 失败：\(error.localizedDescription)"
@@ -101,8 +104,11 @@ extension InProcessScreenCaptureManager: @preconcurrency SCContentSharingPickerO
     func contentSharingPicker(_ picker: SCContentSharingPicker, didUpdateWith filter: SCContentFilter, for stream: SCStream?) {
         Task { @MainActor in
             if let activeStream = self.stream {
+                self.processor.invalidate()
                 self.stream = nil
+                let switchEpoch = self.store.beginScreenShareEpoch()
                 try? await activeStream.stopCapture()
+                guard self.store.screenShareEpoch == switchEpoch else { return }
             }
             startStream(with: filter)
         }
@@ -117,7 +123,10 @@ extension InProcessScreenCaptureManager: @preconcurrency SCContentSharingPickerO
 
 extension InProcessScreenCaptureManager: @preconcurrency SCStreamDelegate, SCStreamOutput {
     func stream(_ stream: SCStream, didStopWithError error: any Error) {
+        let stoppedID = ObjectIdentifier(stream)
         Task { @MainActor in
+            // 仅处理当前活跃流的停止回调，忽略已被替换旧流的晚到事件
+            guard let active = self.stream, ObjectIdentifier(active) == stoppedID else { return }
             self.processor.invalidate()
             self.stream = nil
             store.stopScreenShareSession()
@@ -127,8 +136,10 @@ extension InProcessScreenCaptureManager: @preconcurrency SCStreamDelegate, SCStr
 
     nonisolated func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
         guard type == .screen, sampleBuffer.isValid else { return }
-        if let update = processor.process(sampleBuffer: sampleBuffer) {
+        let streamID = ObjectIdentifier(stream)
+        if let update = processor.process(sampleBuffer: sampleBuffer, streamID: streamID) {
             Task { @MainActor in
+                guard let active = self.stream, ObjectIdentifier(active) == streamID else { return }
                 self.store.recordCapturedFrame(
                     sent: update.sent,
                     width: update.width,
@@ -153,11 +164,13 @@ private final class FrameProcessor: @unchecked Sendable {
     private var lastSampledAt: CFAbsoluteTime = 0
     private var uploadEndpoint: URL?
     private var activeEpoch: UInt64 = 0
+    private var activeStreamID: ObjectIdentifier?
     private var isActive: Bool = false
 
-    func activate(epoch: UInt64, uploadEndpoint: URL?) {
+    func activate(epoch: UInt64, streamID: ObjectIdentifier, uploadEndpoint: URL?) {
         lock.lock()
         self.activeEpoch = epoch
+        self.activeStreamID = streamID
         self.uploadEndpoint = uploadEndpoint
         self.diffEngine.reset()
         self.lastSampledAt = 0
@@ -168,6 +181,7 @@ private final class FrameProcessor: @unchecked Sendable {
     func invalidate() {
         lock.lock()
         self.isActive = false
+        self.activeStreamID = nil
         self.uploadEndpoint = nil
         self.diffEngine.reset()
         lock.unlock()
@@ -182,10 +196,10 @@ private final class FrameProcessor: @unchecked Sendable {
         let frameHash: UInt64
     }
 
-    func process(sampleBuffer: CMSampleBuffer) -> Update? {
+    func process(sampleBuffer: CMSampleBuffer, streamID: ObjectIdentifier) -> Update? {
         let now = CFAbsoluteTimeGetCurrent()
         lock.lock()
-        guard isActive else {
+        guard isActive, activeStreamID == streamID else {
             lock.unlock()
             return nil
         }
@@ -241,7 +255,7 @@ private final class FrameProcessor: @unchecked Sendable {
             }
 
             lock.lock()
-            let stillActive = isActive && activeEpoch == epoch
+            let stillActive = isActive && activeEpoch == epoch && activeStreamID == streamID
             lock.unlock()
             guard stillActive else { return nil }
 

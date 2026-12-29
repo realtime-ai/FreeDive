@@ -233,11 +233,16 @@ public final class DiveSessionStore {
     public var screenMetrics = ScreenShareMetrics()
     public private(set) var screenShareEpoch: UInt64 = 0
     public private(set) var observationSequence: UInt64 = 0
+    public private(set) var latestOCRObservationSequence: UInt64? = nil
     public var awaitingFreshObservation: Bool = false
     public var latestFrameJPEG: Data? {
         didSet {
             if latestFrameJPEG != oldValue {
                 observationSequence &+= 1
+                if latestOCRObservationSequence != observationSequence {
+                    latestScreenText = []
+                    latestOCRObservationSequence = nil
+                }
             }
         }
     }
@@ -245,10 +250,33 @@ public final class DiveSessionStore {
         didSet {
             if latestFrameHash != oldValue {
                 observationSequence &+= 1
+                if latestOCRObservationSequence != observationSequence {
+                    latestScreenText = []
+                    latestOCRObservationSequence = nil
+                }
             }
         }
     }
-    public var latestScreenText: [ScreenOCRLine] = []
+    public var latestScreenText: [ScreenOCRLine] = [] {
+        didSet {
+            if latestScreenText.isEmpty {
+                latestOCRObservationSequence = nil
+            } else {
+                latestOCRObservationSequence = observationSequence
+            }
+        }
+    }
+
+    /// 与当前最新屏幕帧严格对齐的 OCR 文字；换帧后未完成新 OCR 前绝不回传旧页文字。
+    public var activeFrameScreenText: [ScreenOCRLine] {
+        if !hasLiveScreenFrame {
+            return latestScreenText
+        }
+        guard latestOCRObservationSequence == observationSequence else {
+            return []
+        }
+        return latestScreenText
+    }
 
     /// 是否持有当前有效屏幕观测（硬件模式执行前必须满足此门禁）。
     public var hasLiveScreenFrame: Bool {
@@ -321,8 +349,25 @@ public final class DiveSessionStore {
     private var lastHardwareExecutedObservation: ScreenObservationSnapshot?
     private var forceApprovalNextStep: Bool = false
     private var isHydrating: Bool = true
-    private var ocrInFlight: Bool = false
+    private var activeOCRTask: Task<Void, Never>?
     private var syntheticStepHashCounter: UInt64 = 1
+
+    private func clearScreenObservationCache(cancelHardwareApproval: Bool = false) {
+        activeOCRTask?.cancel()
+        activeOCRTask = nil
+        latestFrameJPEG = nil
+        latestFrameHash = 0
+        latestScreenText = []
+        latestOCRObservationSequence = nil
+        activePlanObservation = nil
+        pendingApprovalObservation = nil
+        awaitingFreshObservation = false
+        if cancelHardwareApproval, mode == .hardware, pendingApproval != nil {
+            pendingApproval = nil
+            pausedStepIndex = nil
+            isExecuting = false
+        }
+    }
 
     /// 硬件下发前的最终同步复核（位于所有 `await` 之后、调用 `runner.execute` 之前，杜绝 TOCTOU 窗口）。
     private func validateHardwareDispatch(
@@ -346,15 +391,16 @@ public final class DiveSessionStore {
             sequence: observationSequence,
             frameHash: latestFrameHash,
             jpegBytes: latestFrameJPEG,
-            ocrTexts: latestScreenText.map(\.text),
+            ocrTexts: activeFrameScreenText.map(\.text),
             shareEpoch: screenShareEpoch
         )
     }
 
-    /// 供 ScreenCaptureKit 启动采集会话前生成新一轮会话代次，用于丢弃停止后的迟到帧。
+    /// 供 ScreenCaptureKit 启动或切换采集源前生成新一轮会话代次，立即清空旧源画面并丢弃旧源迟到帧。
     @discardableResult
     public func beginScreenShareEpoch() -> UInt64 {
         screenShareEpoch &+= 1
+        clearScreenObservationCache(cancelHardwareApproval: true)
         return screenShareEpoch
     }
 
@@ -650,12 +696,13 @@ public final class DiveSessionStore {
     }
 
     public func startScreenShareSession() {
+        clearScreenObservationCache(cancelHardwareApproval: true)
         screenMetrics = ScreenShareMetrics(
             isBroadcasting: true,
             memoryMB: 0,
-            framesSent: max(1, screenMetrics.framesSent),
-            framesSkippedStatic: screenMetrics.framesSkippedStatic,
-            lastFrameAt: Date(),
+            framesSent: 0,
+            framesSkippedStatic: 0,
+            lastFrameAt: nil,
             width: 540,
             height: 1170
         )
@@ -685,6 +732,11 @@ public final class DiveSessionStore {
                 latestFrameHash = frameHash
             }
             if let jpegData, !jpegData.isEmpty {
+                // 新帧到达后立即作废上一帧的 OCR 缓存，确保在当前帧 OCR 完成前不会把旧文字混入新图
+                activeOCRTask?.cancel()
+                activeOCRTask = nil
+                latestScreenText = []
+                latestOCRObservationSequence = nil
                 latestFrameJPEG = jpegData
                 triggerOnDeviceOCR(for: jpegData, epoch: screenShareEpoch, frameSeq: observationSequence)
             }
@@ -693,28 +745,31 @@ public final class DiveSessionStore {
         }
     }
 
-    public func updateScreenOCR(_ lines: [ScreenOCRLine]) {
-        latestScreenText = ScreenOCRFormatter.inReadingOrder(lines)
+    public func updateScreenOCR(_ lines: [ScreenOCRLine], forObservationSequence expectedSequence: UInt64? = nil) {
+        if let expectedSequence, expectedSequence != observationSequence {
+            return
+        }
+        let ordered = ScreenOCRFormatter.inReadingOrder(lines)
+        latestScreenText = ordered
+        latestOCRObservationSequence = ordered.isEmpty ? nil : observationSequence
     }
 
     private func triggerOnDeviceOCR(for jpegData: Data, epoch: UInt64, frameSeq: UInt64) {
-        guard !ocrInFlight else { return }
-        ocrInFlight = true
+        activeOCRTask?.cancel()
         let recognizer = textRecognizer
-        Task { [weak self] in
+        activeOCRTask = Task { [weak self] in
             let recognized = await recognizer.recognizeText(inJPEG: jpegData)
             await MainActor.run {
                 guard let self else { return }
-                self.ocrInFlight = false
-                // 停止共享或已到达新帧时，丢弃在途 OCR 回调，防止旧画面文字回灌会话
+                guard !Task.isCancelled else { return }
+                // 停止共享、切换采集源或已到达新帧时，丢弃旧帧 OCR 回调，防止旧页文字回灌
                 guard self.screenShareEpoch == epoch,
                       self.latestFrameJPEG != nil,
                       self.observationSequence == frameSeq else {
                     return
                 }
-                if !recognized.isEmpty {
-                    self.updateScreenOCR(recognized)
-                }
+                self.activeOCRTask = nil
+                self.updateScreenOCR(recognized, forObservationSequence: frameSeq)
             }
         }
     }
@@ -723,20 +778,7 @@ public final class DiveSessionStore {
         screenShareEpoch &+= 1
         screenMetrics.isBroadcasting = false
         screenMetrics.memoryMB = 0
-        latestFrameJPEG = nil
-        latestFrameHash = 0
-        latestScreenText = []
-        ocrInFlight = false
-        awaitingFreshObservation = false
-        if mode == .hardware {
-            activePlanObservation = nil
-            pendingApprovalObservation = nil
-            if pendingApproval != nil {
-                pendingApproval = nil
-                pausedStepIndex = nil
-                isExecuting = false
-            }
-        }
+        clearScreenObservationCache(cancelHardwareApproval: true)
         statusBanner = "已停止屏幕共享，已清空屏幕画面缓存"
     }
 
@@ -909,7 +951,7 @@ public final class DiveSessionStore {
         let planInput = MobilePlanInput(
             goal: goal,
             mode: mode,
-            screenLines: latestScreenText,
+            screenLines: activeFrameScreenText,
             screenJPEG: latestFrameJPEG,
             recentMessages: recentHistory,
             textInputStrategy: textInputStrategy,
