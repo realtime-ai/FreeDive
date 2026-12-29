@@ -315,12 +315,31 @@ public final class DiveSessionStore {
     private var activeTurnGeneration: UInt64 = 0
     private var activeGoalText: String = ""
     private var pendingPlanReply: String?
+    private var activePlanObservation: ScreenObservationSnapshot?
+    private var activePlanHasExecutedHardwareAction: Bool = false
     private var pendingApprovalObservation: ScreenObservationSnapshot?
     private var lastHardwareExecutedObservation: ScreenObservationSnapshot?
     private var forceApprovalNextStep: Bool = false
     private var isHydrating: Bool = true
     private var ocrInFlight: Bool = false
     private var syntheticStepHashCounter: UInt64 = 1
+
+    /// 硬件下发前的最终同步复核（位于所有 `await` 之后、调用 `runner.execute` 之前，杜绝 TOCTOU 窗口）。
+    private func validateHardwareDispatch(
+        generation: UInt64,
+        expectedObservation: ScreenObservationSnapshot?
+    ) -> String? {
+        guard generation == activeTurnGeneration else { return "任务已切换或中止" }
+        guard mode == .hardware else { return "当前已退出硬件模式" }
+        guard !hardwareEmergencyStopped else { return "硬件处于急停锁定状态" }
+        guard lastPlanSource == .remoteLLM else { return "离线演示回退禁止下发物理硬件" }
+        guard hasLiveScreenFrame else { return "当前未收到实时屏幕画面或已停止共享，已拒绝盲操作" }
+        guard let expected = expectedObservation else { return "当前计划未绑定有效屏幕观测，已拒绝执行" }
+        guard captureObservationSnapshot() == expected else {
+            return "等待期间屏幕画面或共享会话已变化，原规划坐标已作废"
+        }
+        return nil
+    }
 
     private func captureObservationSnapshot() -> ScreenObservationSnapshot {
         ScreenObservationSnapshot(
@@ -709,11 +728,14 @@ public final class DiveSessionStore {
         latestScreenText = []
         ocrInFlight = false
         awaitingFreshObservation = false
-        if mode == .hardware, pendingApproval != nil {
-            pendingApproval = nil
+        if mode == .hardware {
+            activePlanObservation = nil
             pendingApprovalObservation = nil
-            pausedStepIndex = nil
-            isExecuting = false
+            if pendingApproval != nil {
+                pendingApproval = nil
+                pausedStepIndex = nil
+                isExecuting = false
+            }
         }
         statusBanner = "已停止屏幕共享，已清空屏幕画面缓存"
     }
@@ -845,6 +867,8 @@ public final class DiveSessionStore {
         messages.append(ChatEntry(role: .user, text: prompt))
         pendingApproval = nil
         pendingApprovalObservation = nil
+        activePlanObservation = nil
+        activePlanHasExecutedHardwareAction = false
         pausedStepIndex = nil
         lastHardwareExecutedObservation = nil
         awaitingFreshObservation = false
@@ -868,6 +892,8 @@ public final class DiveSessionStore {
             return
         }
         awaitingFreshObservation = false
+        activePlanObservation = nil
+        activePlanHasExecutedHardwareAction = false
         isPlanning = true
         isExecuting = true
         let goalToContinue = activeGoalText.isEmpty ? (activePlan?.title ?? "继续当前任务") : activeGoalText
@@ -875,6 +901,10 @@ public final class DiveSessionStore {
     }
 
     private func planAndRun(goal: String, generation: UInt64, forceApprovalForFirstAction: Bool) async {
+        // 锁定规划器实际读取的那一帧快照，回包后必须严格核对帧版本未漂移
+        let plannedObservation = captureObservationSnapshot()
+        let plannedHadLiveFrame = hasLiveScreenFrame
+
         let recentHistory = messages.suffix(6).map { "\($0.role.rawValue): \($0.text)" }
         let planInput = MobilePlanInput(
             goal: goal,
@@ -896,8 +926,33 @@ public final class DiveSessionStore {
             statusBanner = notice
         }
         pendingPlanReply = output.reply.isEmpty ? nil : output.reply
-        forceApprovalNextStep = forceApprovalForFirstAction
         let plan = TaskPlan(title: output.planTitle, mode: mode, steps: output.steps)
+
+        // 硬件模式时序保护：规划期间换页或停止共享，立刻作废旧帧规划，绝不下发旧坐标
+        if mode == .hardware {
+            let currentObs = captureObservationSnapshot()
+            if plannedHadLiveFrame && (!hasLiveScreenFrame || currentObs != plannedObservation) {
+                var stalePlan = plan
+                for i in stalePlan.steps.indices {
+                    stalePlan.steps[i].state = .cancelled
+                }
+                stalePlan.isFinished = true
+                activePlan = stalePlan
+                activePlanObservation = nil
+                activePlanHasExecutedHardwareAction = false
+                isExecuting = false
+                awaitingFreshObservation = hasLiveScreenFrame
+                statusBanner = hasLiveScreenFrame
+                    ? "规划期间屏幕画面已变化，已作废旧画面规划，请基于最新画面重新规划。"
+                    : "规划期间屏幕共享已停止，已作废本次硬件操作。"
+                syncLiveActivity()
+                return
+            }
+        }
+
+        activePlanObservation = plannedHadLiveFrame ? plannedObservation : nil
+        activePlanHasExecutedHardwareAction = false
+        forceApprovalNextStep = forceApprovalForFirstAction
         activePlan = plan
         if mode == .demo {
             demoCanvas.currentScreenTitle = plan.title
@@ -1008,6 +1063,8 @@ public final class DiveSessionStore {
         }
         pendingApproval = nil
         pendingApprovalObservation = nil
+        activePlanObservation = nil
+        activePlanHasExecutedHardwareAction = false
         pausedStepIndex = nil
         lastHardwareExecutedObservation = nil
         awaitingFreshObservation = false
@@ -1099,40 +1156,61 @@ public final class DiveSessionStore {
         let effectiveSafetyLevel: SafetyLevel = forceApprovalNextStep ? .everyAction : safetyLevel
         let guardEngine = SafetyGuard(level: effectiveSafetyLevel)
 
-        // 先计算当前观测与权限门禁：硬件模式必须有真实画面、真实非演示规划、硬件已就绪
-        let hasFrameForStep: Bool = (mode == .demo) ? true : hasLiveScreenFrame
+        // 先异步查询硬件就绪状态；之后再在无 await 间隔的同步临界区统一复核帧与权限（杜绝 await 期间停止共享/换页 TOCTOU）
         let planAllowsHardware: Bool = (mode == .demo) || (lastPlanSource == .remoteLLM)
-        let hwReady: Bool
+        let rawHardwareReady: Bool
         if mode == .hardware {
             if !planAllowsHardware {
-                hwReady = false
+                rawHardwareReady = false
             } else if let esp32 = esp32Actuator {
-                hwReady = await esp32.isReadyForAutomatedInput
+                rawHardwareReady = await esp32.isReadyForAutomatedInput
             } else if hasCustomHardwareActuator {
-                hwReady = await actuator.isConnected
+                rawHardwareReady = await actuator.isConnected
             } else {
-                hwReady = false
+                rawHardwareReady = false
             }
         } else {
-            hwReady = (mode == .demo)
+            rawHardwareReady = (mode == .demo)
         }
+
+        // 所有 await 返回后立即重新校验会话代次、实时画面、帧版本与单步门禁
+        guard generation == activeTurnGeneration, var freshPlan = activePlan, index < freshPlan.steps.count else {
+            return false
+        }
+
+        // 硬件模式单步观测边界：每一份由单帧规划出的计划最多只允许下发 1 次物理动作；
+        // 即使第 1 步等回执期间已经到了新画面，第 2 步也属于旧规划坐标，必须停止并基于新画面重新规划。
+        if mode == .hardware, step.action != nil, activePlanHasExecutedHardwareAction {
+            freshPlan.steps[index].state = .pending
+            freshPlan.steps[index].detail = "等待基于最新屏幕画面重新规划后再执行：\(step.detail)"
+            activePlan = freshPlan
+            pausedStepIndex = index
+            awaitingFreshObservation = true
+            isExecuting = false
+            statusBanner = "已完成本轮单步硬件操作，请基于最新屏幕画面重新规划后再继续下一步"
+            syncLiveActivity()
+            return false
+        }
+
+        let hasFrameForStep: Bool = (mode == .demo) ? true : hasLiveScreenFrame
+        let dispatchBlockReason: String? = (mode == .hardware && step.action != nil)
+            ? validateHardwareDispatch(generation: generation, expectedObservation: activePlanObservation)
+            : nil
+
+        let hwReady = rawHardwareReady && (dispatchBlockReason == nil)
         let capabilities = harness.resolveCapabilities(mode: mode, hasFrame: hasFrameForStep, hardwareInputReady: hwReady)
         lastStepCapabilities = capabilities
 
-        // 硬件模式下单步视觉门禁（allowsChaining == false）：同一帧已执行过硬件动作时，必须等新画面重新观测确认后再继续
-        if mode == .hardware, step.action != nil, capabilities.allowsInput, !capabilities.allowsChaining {
-            let currentObs = captureObservationSnapshot()
-            if let prevObs = lastHardwareExecutedObservation, prevObs == currentObs {
-                plan.steps[index].state = .pending
-                plan.steps[index].detail = "等待新屏幕画面到达后再确认执行：\(step.detail)"
-                activePlan = plan
-                pausedStepIndex = index
-                awaitingFreshObservation = true
-                isExecuting = false
-                statusBanner = "已执行 1 步硬件动作，正在等待最新屏幕画面以确认下一步（禁止同帧连点）"
-                syncLiveActivity()
-                return false
-            }
+        // 若硬件模式下画面已漂移（例如在等待就绪/审批期间换页），直接中止旧坐标动作并提示重规划
+        if mode == .hardware, step.action != nil, let blockReason = dispatchBlockReason, hasFrameForStep {
+            freshPlan.steps[index].state = .cancelled
+            freshPlan.isFinished = true
+            activePlan = freshPlan
+            isExecuting = false
+            awaitingFreshObservation = true
+            statusBanner = blockReason
+            syncLiveActivity()
+            return false
         }
 
         // 仅在真正具备输入能力（或 Demo 模式）时才触发高危审批拦截；无画面/降级指引不会进入硬件审批
@@ -1144,10 +1222,10 @@ public final class DiveSessionStore {
             appName: step.targetApp
            ) {
             forceApprovalNextStep = false
-            plan.steps[index].state = .waitingApproval
-            activePlan = plan
+            freshPlan.steps[index].state = .waitingApproval
+            activePlan = freshPlan
             pendingApproval = approval
-            pendingApprovalObservation = captureObservationSnapshot()
+            pendingApprovalObservation = activePlanObservation ?? captureObservationSnapshot()
             pausedStepIndex = index
             statusBanner = "高危操作已暂停：\(approval.category.title)"
             if mode == .demo {
@@ -1169,17 +1247,31 @@ public final class DiveSessionStore {
         }
 
         if capabilities.allowsInput, let action = step.action {
+            // 下发前最后一道同步门禁：无任何 await 间隔，保证不会向物理硬件发送过期/无帧动作
+            if mode == .hardware, let finalReason = validateHardwareDispatch(generation: generation, expectedObservation: activePlanObservation) {
+                freshPlan.steps[index].state = .cancelled
+                freshPlan.isFinished = true
+                activePlan = freshPlan
+                isExecuting = false
+                statusBanner = finalReason
+                syncLiveActivity()
+                return false
+            }
+
             forceApprovalNextStep = false
-            let obsBeforeExecute = captureObservationSnapshot()
+            let obsBeforeExecute = activePlanObservation ?? captureObservationSnapshot()
+            if mode == .hardware {
+                activePlanHasExecutedHardwareAction = true
+                lastHardwareExecutedObservation = obsBeforeExecute
+            }
             let runner: any HardwareActuator = mode == .hardware ? actuator : mockActuator
             do {
                 let receipt = try await runner.execute(action)
-                guard generation == activeTurnGeneration else { return false }
-                if mode == .hardware {
-                    lastHardwareExecutedObservation = obsBeforeExecute
+                guard generation == activeTurnGeneration, var postPlan = activePlan, index < postPlan.steps.count else {
+                    return false
                 }
-                plan.steps[index].latencyMs = receipt.latencyMs
-                plan.steps[index].detail = "\(step.detail) · \(receipt.channel) \(receipt.latencyMs)ms"
+                postPlan.steps[index].latencyMs = receipt.latencyMs
+                postPlan.steps[index].detail = "\(step.detail) · \(receipt.channel) \(receipt.latencyMs)ms"
                 if mode == .demo {
                     recordDemoCanvasAction(action, step: step, latencyMs: receipt.latencyMs)
                 }
@@ -1206,9 +1298,9 @@ public final class DiveSessionStore {
                     case let .switchStrategy(_, reason, _):
                         statusBanner = "看门狗提醒：\(reason)"
                     case let .suspendForHuman(reason, _):
-                        plan.steps[index].state = .done
-                        plan.isFinished = true
-                        activePlan = plan
+                        postPlan.steps[index].state = .done
+                        postPlan.isFinished = true
+                        activePlan = postPlan
                         isExecuting = false
                         statusBanner = "已自动暂停等待你接手：\(reason)"
                         messages.append(ChatEntry(role: .system, text: "界面似乎没有按预期推进（\(reason)），已为你停下，请确认后继续。"))
@@ -1216,6 +1308,10 @@ public final class DiveSessionStore {
                         return false
                     }
                 }
+                postPlan.steps[index].state = .done
+                activePlan = postPlan
+                syncLiveActivity()
+                return true
             } catch {
                 await emergencyStopAll(reason: "执行中断：\(error.localizedDescription)")
                 return false
@@ -1233,13 +1329,12 @@ public final class DiveSessionStore {
             } else {
                 prefix = "副驾指引："
             }
-            plan.steps[index].detail = "\(prefix)\(step.detail)"
+            freshPlan.steps[index].detail = "\(prefix)\(step.detail)"
+            freshPlan.steps[index].state = .done
+            activePlan = freshPlan
+            syncLiveActivity()
+            return true
         }
-
-        plan.steps[index].state = .done
-        activePlan = plan
-        syncLiveActivity()
-        return true
     }
 
     private func recordDemoCanvasAction(_ action: HardwareAction, step: PlanStep, latencyMs: Int) {

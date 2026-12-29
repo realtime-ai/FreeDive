@@ -696,4 +696,159 @@ struct OhMyDiveComprehensiveTests {
         try keychain.deleteSecret(account: account)
         #expect(keychain.loadSecret(account: account) == nil)
     }
+
+    // MARK: - Review Round 2 Async Timing / TOCTOU Regression Suite
+
+    private actor AsyncPauseGate {
+        private var continuation: CheckedContinuation<Void, Never>?
+        private var released = false
+
+        func pause() async {
+            guard !released else { return }
+            await withCheckedContinuation { continuation = $0 }
+        }
+
+        func isPaused() -> Bool { continuation != nil }
+
+        func release() {
+            released = true
+            continuation?.resume()
+            continuation = nil
+        }
+    }
+
+    private struct GatedTimingPlanner: MobilePlanning {
+        let gate: AsyncPauseGate?
+        let stepCount: Int
+
+        func plan(_ input: MobilePlanInput) async -> MobilePlanOutput {
+            await gate?.pause()
+            let steps = (0..<stepCount).map { idx in
+                PlanStep(
+                    title: "Step \(idx + 1)",
+                    detail: "Timing step \(idx + 1)",
+                    action: .tap(xNorm: 0.4, yNorm: 0.6, label: "Step \(idx + 1)"),
+                    targetApp: "Fixture",
+                    targetLabel: "Step \(idx + 1)"
+                )
+            }
+            return MobilePlanOutput(planTitle: "Timing Plan", reply: "", steps: steps, source: .remoteLLM)
+        }
+
+        func testConnection(config: AIConfig, apiKey: String) async throws -> String { "OK" }
+    }
+
+    private actor GatedTimingActuator: HardwareActuator {
+        nonisolated let channelName = "gated-timing"
+        let executeGate: AsyncPauseGate?
+        let readinessGate: AsyncPauseGate?
+        private(set) var actions: [HardwareAction] = []
+
+        init(executeGate: AsyncPauseGate? = nil, readinessGate: AsyncPauseGate? = nil) {
+            self.executeGate = executeGate
+            self.readinessGate = readinessGate
+        }
+
+        var isConnected: Bool {
+            get async {
+                await readinessGate?.pause()
+                return true
+            }
+        }
+
+        func execute(_ action: HardwareAction) async throws -> ActionReceipt {
+            actions.append(action)
+            await executeGate?.pause()
+            return ActionReceipt(action: action, channel: channelName, latencyMs: 1, accepted: true)
+        }
+
+        func emergencyStop() async {}
+    }
+
+    private func waitUntilPaused(_ gate: AsyncPauseGate) async -> Bool {
+        for _ in 0..<100 {
+            if await gate.isPaused() { return true }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        return false
+    }
+
+    @Test("Timing #1: 模型规划期间换页，旧帧规划结果作废且不下发点击")
+    @MainActor
+    func timing1PlannerResultInvalidAfterScreenChanges() async {
+        let gate = AsyncPauseGate()
+        let actuator = GatedTimingActuator()
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ohmydive-t1-\(UUID().uuidString)")
+        let store = DiveSessionStore(
+            actuator: actuator,
+            bridge: AppGroupBridge(directory: dir),
+            planner: GatedTimingPlanner(gate: gate, stepCount: 1)
+        )
+        store.mode = .hardware
+        store.latestFrameJPEG = Data([1])
+        store.latestFrameHash = 1
+
+        let task = Task { await store.submitUserPrompt("Timing #1") }
+        #expect(await waitUntilPaused(gate))
+        store.latestFrameJPEG = Data([2])
+        store.latestFrameHash = 2
+        await gate.release()
+        await task.value
+
+        #expect((await actuator.actions).isEmpty)
+        #expect(store.awaitingFreshObservation == true)
+    }
+
+    @Test("Timing #2: 第一步等硬件回执期间到达新帧，绝不继续执行旧计划第二步")
+    @MainActor
+    func timing2FrameArrivesDuringFirstActionReceiptBlocksOldStep2() async {
+        let gate = AsyncPauseGate()
+        let actuator = GatedTimingActuator(executeGate: gate)
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ohmydive-t2-\(UUID().uuidString)")
+        let store = DiveSessionStore(
+            actuator: actuator,
+            bridge: AppGroupBridge(directory: dir),
+            planner: GatedTimingPlanner(gate: nil, stepCount: 2)
+        )
+        store.mode = .hardware
+        store.latestFrameJPEG = Data([1])
+        store.latestFrameHash = 1
+
+        let task = Task { await store.submitUserPrompt("Timing #2") }
+        #expect(await waitUntilPaused(gate))
+        // 在第 1 步硬件回执尚未返回时，新屏幕帧已经到达
+        store.latestFrameJPEG = Data([2])
+        store.latestFrameHash = 2
+        await gate.release()
+        await task.value
+
+        #expect((await actuator.actions).count == 1)
+        #expect(store.awaitingFreshObservation == true)
+    }
+
+    @Test("Timing #3: 等待硬件就绪期间停止屏幕共享，返回后绝不下发点击")
+    @MainActor
+    func timing3StopSharingWhileHardwareReadinessPendingBlocksDispatch() async {
+        let gate = AsyncPauseGate()
+        let actuator = GatedTimingActuator(readinessGate: gate)
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ohmydive-t3-\(UUID().uuidString)")
+        let store = DiveSessionStore(
+            actuator: actuator,
+            bridge: AppGroupBridge(directory: dir),
+            planner: GatedTimingPlanner(gate: nil, stepCount: 1)
+        )
+        store.mode = .hardware
+        store.startScreenShareSession()
+        store.latestFrameJPEG = Data([1])
+        store.latestFrameHash = 1
+
+        let task = Task { await store.submitUserPrompt("Timing #3") }
+        #expect(await waitUntilPaused(gate))
+        store.stopScreenShareSession()
+        await gate.release()
+        await task.value
+
+        #expect((await actuator.actions).isEmpty)
+        #expect(store.hasLiveScreenFrame == false)
+    }
 }
