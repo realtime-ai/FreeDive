@@ -341,6 +341,31 @@ public struct DiveHomeView<ScreenShareAccessory: View>: View {
                 TaskPlanCard(plan: plan)
             }
 
+            if store.mode == .hardware, store.awaitingFreshObservation {
+                HStack(spacing: 10) {
+                    Image(systemName: "eye.trianglebadge.exclamationmark")
+                        .foregroundStyle(DiveTheme.luminousCyan)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("单步执行完成 · 等待新画面")
+                            .font(.system(size: 12, weight: .bold))
+                        Text("硬件模式禁止同帧连点，确认新画面到达后点击继续重新观测规划")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button("按新画面继续") {
+                        Task { await store.resumeHardwareAfterFreshObservation() }
+                    }
+                    .font(.system(size: 11.5, weight: .bold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(DiveTheme.accentGradient, in: Capsule())
+                    .buttonStyle(TactileScaleButtonStyle())
+                }
+                .diveCard(cornerRadius: 16, padding: 12)
+            }
+
             if store.mode == .demo, store.demoCanvas.rippleSequence > 0 || store.demoCanvas.highlightPaymentButton {
                 HStack(spacing: 10) {
                     Image(systemName: "sparkles.tv.fill")

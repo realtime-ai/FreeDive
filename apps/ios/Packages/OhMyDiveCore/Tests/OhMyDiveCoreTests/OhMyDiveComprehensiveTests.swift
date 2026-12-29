@@ -496,4 +496,204 @@ struct OhMyDiveComprehensiveTests {
         await store.submitUserPrompt("测试卡死检测")
         #expect(store.harness.watchdog.strategySwitchCount >= 1 || store.statusBanner?.contains("看门狗") == true || store.statusBanner?.contains("暂停") == true)
     }
+
+    // MARK: - Review Findings 1~5 Safety Regression Suite
+
+    private actor RecordingRemotePlanner: MobilePlanning {
+        var lastInput: MobilePlanInput?
+        var callCount: Int = 0
+        let label: String
+        let stepCount: Int
+
+        init(label: String, stepCount: Int = 1) {
+            self.label = label
+            self.stepCount = stepCount
+        }
+
+        func plan(_ input: MobilePlanInput) async -> MobilePlanOutput {
+            lastInput = input
+            callCount += 1
+            return MobilePlanOutput(
+                planTitle: "Remote Plan #\(callCount)",
+                reply: "",
+                steps: (0..<stepCount).map { idx in
+                    PlanStep(
+                        title: "\(label) #\(idx + 1)",
+                        detail: label,
+                        action: .tap(xNorm: 0.4, yNorm: 0.6, label: label),
+                        targetApp: "Fixture",
+                        targetLabel: label
+                    )
+                },
+                source: .remoteLLM
+            )
+        }
+
+        func testConnection(config: AIConfig, apiKey: String) async throws -> String { "OK" }
+    }
+
+    private struct DelayedTextRecognizer: ScreenTextRecognizing {
+        let delayMs: Int
+        let lines: [ScreenOCRLine]
+        func recognizeText(inJPEG jpegData: Data) async -> [ScreenOCRLine] {
+            try? await Task.sleep(for: .milliseconds(delayMs))
+            return lines
+        }
+    }
+
+    @Test("Review #1: 停止屏幕共享立即清空画面/OCR/哈希，丢弃在途 OCR 与迟到帧")
+    @MainActor
+    func review1StoppingShareRevokesCacheAndDropsInFlight() async throws {
+        let planner = RecordingRemotePlanner(label: "Settings")
+        let slowOCR = DelayedTextRecognizer(
+            delayMs: 60,
+            lines: [ScreenOCRLine(text: "绝密内容", box: ScreenNormRect(x: 0.1, y: 0.1, width: 0.4, height: 0.05))]
+        )
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ohmydive-r1-\(UUID().uuidString)")
+        let store = DiveSessionStore(
+            bridge: AppGroupBridge(directory: dir),
+            planner: planner,
+            textRecognizer: slowOCR
+        )
+
+        let epoch = store.beginScreenShareEpoch()
+        store.startScreenShareSession()
+        store.recordCapturedFrame(sent: true, width: 540, height: 1170, jpegData: Data([1, 2, 3]), frameHash: 42, shareEpoch: epoch)
+        store.latestScreenText = [ScreenOCRLine(text: "旧屏幕文字", box: ScreenNormRect(x: 0, y: 0, width: 0.2, height: 0.1))]
+
+        // 停止共享：立刻清空缓存并使旧 epoch 失效
+        store.stopScreenShareSession()
+        // 模拟停止后迟到的采集帧回调 -> 必须被丢弃
+        store.recordCapturedFrame(sent: true, width: 540, height: 1170, jpegData: Data([9, 9, 9]), frameHash: 99, shareEpoch: epoch)
+        // 等待在途 OCR 完成 -> 也必须被丢弃，不能回灌旧文字
+        try await Task.sleep(for: .milliseconds(90))
+
+        await store.submitUserPrompt("Summarize")
+        let input = await planner.lastInput
+        #expect(input?.screenJPEG == nil)
+        #expect(input?.screenLines.isEmpty == true)
+        #expect(store.latestFrameJPEG == nil)
+        #expect(store.latestFrameHash == 0)
+        #expect(store.latestScreenText.isEmpty)
+    }
+
+    @Test("Review #2: 硬件模式未收到实时画面时严禁下发点击")
+    @MainActor
+    func review2HardwareNeedsActualFrame() async {
+        let actuator = MockHardwareActuator(connected: true, simulatedLatencyMs: 0)
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ohmydive-r2-\(UUID().uuidString)")
+        let store = DiveSessionStore(
+            actuator: actuator,
+            bridge: AppGroupBridge(directory: dir),
+            planner: RecordingRemotePlanner(label: "Settings")
+        )
+        store.mode = .hardware
+        await store.submitUserPrompt("Settings")
+        let receipts = await actuator.recordedReceipts()
+        #expect(receipts.isEmpty)
+        #expect(store.lastStepCapabilities.allowsInput == false)
+    }
+
+    @Test("Review #3: 硬件模式单步视觉门禁禁止同帧连点，新画面到达后才可重新规划继续")
+    @MainActor
+    func review3SecondHardwareStepRequiresFreshObservation() async {
+        let actuator = MockHardwareActuator(connected: true, simulatedLatencyMs: 0)
+        let planner = RecordingRemotePlanner(label: "Settings", stepCount: 2)
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ohmydive-r3-\(UUID().uuidString)")
+        let store = DiveSessionStore(
+            actuator: actuator,
+            bridge: AppGroupBridge(directory: dir),
+            planner: planner
+        )
+        store.mode = .hardware
+        store.latestFrameJPEG = Data([1, 2, 3])
+        store.latestFrameHash = 42
+
+        await store.submitUserPrompt("Physical action fixture")
+        #expect((await actuator.recordedReceipts()).count == 1)
+        #expect(store.awaitingFreshObservation == true)
+
+        // 画面未变化时尝试继续 -> 仍拒绝执行第 2 步
+        await store.resumeHardwareAfterFreshObservation()
+        #expect((await actuator.recordedReceipts()).count == 1)
+
+        // 新画面到达后调用继续 -> 重新规划并执行下一步（依然受单步门禁限制）
+        store.latestFrameJPEG = Data([7, 8, 9])
+        store.latestFrameHash = 77
+        await store.resumeHardwareAfterFreshObservation()
+        #expect((await actuator.recordedReceipts()).count == 2)
+        #expect(await planner.callCount == 2)
+    }
+
+    @Test("Review #4: 高危审批等待期间换页时拒绝执行旧坐标并基于新画面重新审批")
+    @MainActor
+    func review4ApprovalRequiresSameScreenAndReplansOnChange() async throws {
+        let actuator = MockHardwareActuator(connected: true, simulatedLatencyMs: 0)
+        let planner = RecordingRemotePlanner(label: "确认支付")
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ohmydive-r4-\(UUID().uuidString)")
+        let store = DiveSessionStore(
+            actuator: actuator,
+            bridge: AppGroupBridge(directory: dir),
+            planner: planner
+        )
+        store.mode = .hardware
+        store.latestFrameJPEG = Data([1, 2, 3])
+        store.latestFrameHash = 42
+
+        await store.submitUserPrompt("Physical action fixture")
+        let firstApproval = try #require(store.pendingApproval)
+
+        // 等待确认期间页面发生变化
+        store.latestFrameJPEG = Data([4, 5, 6])
+        store.latestFrameHash = 24
+        await store.resolveApproval(.allowOnce)
+
+        // 绝不执行旧坐标，且触发了基于新画面的重新规划与新审批
+        #expect((await actuator.recordedReceipts()).isEmpty)
+        #expect(await planner.callCount == 2)
+        let replannedApproval = try #require(store.pendingApproval)
+        #expect(replannedApproval.id != firstApproval.id)
+
+        // 在新画面保持不变的情况下确认新审批 -> 允许执行 1 次
+        await store.resolveApproval(.allowOnce)
+        #expect((await actuator.recordedReceipts()).count == 1)
+    }
+
+    @Test("Review #5: 硬件模式无 API Key 时离线演示模板绝不向物理执行器下发动作")
+    @MainActor
+    func review5HardwareNeverExecutesDemoFallback() async {
+        let actuator = MockHardwareActuator(connected: true, simulatedLatencyMs: 0)
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ohmydive-r5-\(UUID().uuidString)")
+        let store = DiveSessionStore(
+            actuator: actuator,
+            bridge: AppGroupBridge(directory: dir)
+        )
+        store.mode = .hardware
+        store.latestFrameJPEG = Data([1, 2, 3])
+        store.latestFrameHash = 42
+
+        await store.submitUserPrompt("帮我做一份购物清单")
+        #expect((await actuator.recordedReceipts()).isEmpty)
+
+        await store.submitUserPrompt("帮我点一杯少冰美式，到付款前停下")
+        #expect((await actuator.recordedReceipts()).isEmpty)
+    }
+
+    @Test("Keychain 实测: KeychainSecretStore 真实系统钥匙串写入、读取、更新与删除闭环")
+    func realKeychainSecretStoreRoundTrip() throws {
+        let service = "cc.dot.ohmydive.unittest.\(UUID().uuidString)"
+        let account = "test_api_key"
+        let keychain = KeychainSecretStore(service: service)
+        defer { try? keychain.deleteSecret(account: account) }
+
+        #expect(keychain.loadSecret(account: account) == nil)
+        try keychain.saveSecret("sk-unit-initial-1234", account: account)
+        #expect(keychain.loadSecret(account: account) == "sk-unit-initial-1234")
+
+        try keychain.saveSecret("sk-unit-updated-5678", account: account)
+        #expect(keychain.loadSecret(account: account) == "sk-unit-updated-5678")
+
+        try keychain.deleteSecret(account: account)
+        #expect(keychain.loadSecret(account: account) == nil)
+    }
 }

@@ -249,12 +249,35 @@ struct ESP32LiveHarnessTests {
     @Test("5. 物理 A 键远程高危放行 + 断连零重放与重连恢复（全链路 DiveSessionStore）")
     @MainActor
     func physicalButtonAApprovalAndDisconnectRecovery() async throws {
+        struct PaymentStepRemotePlanner: MobilePlanning {
+            func plan(_ input: MobilePlanInput) async -> MobilePlanOutput {
+                MobilePlanOutput(
+                    planTitle: "外卖付款确认",
+                    reply: "检测到付款按钮，等待你确认。",
+                    steps: [
+                        PlanStep(
+                            title: "停在付款按钮前等待确认",
+                            detail: "准备点击「确认支付 ¥38.00」",
+                            action: .tap(xNorm: 0.80, yNorm: 0.92, label: "确认支付 ¥38.00"),
+                            targetApp: "美团外卖",
+                            targetLabel: "确认支付 ¥38.00"
+                        )
+                    ],
+                    source: .remoteLLM
+                )
+            }
+            func testConnection(config: AIConfig, apiKey: String) async throws -> String { "OK" }
+        }
+
         let (transport, actuator) = await makeConnectedPair(receiptTimeoutMs: 2_000, requiresCalibration: true)
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ohmydive-esp32-\(UUID().uuidString)")
-        let store = DiveSessionStore(bridge: AppGroupBridge(directory: dir))
+        let store = DiveSessionStore(
+            bridge: AppGroupBridge(directory: dir),
+            planner: PaymentStepRemotePlanner()
+        )
         await store.attachESP32Actuator(actuator)
 
-        // 1) 完成配对握手与校准
+        // 1) 完成配对握手与校准，并提供真实实时屏幕帧
         _ = try await actuator.handleConnectedAndSubscribed()
         try await Task.sleep(for: .milliseconds(40))
         #expect(store.mode == .hardware)
@@ -263,20 +286,21 @@ struct ESP32LiveHarnessTests {
 
         await store.runCalibrationTap()
         #expect(store.calibration.passed == true)
+        store.recordCapturedFrame(sent: true, width: 540, height: 1170, jpegData: Data([0xFF, 0xD8, 0xFF]), frameHash: 0xCAFE_1234)
 
-        // 2) 下单任务自动在支付前暂停，并向 StopWatch 推送 approval 卡片
-        await store.submitUserPrompt("帮我点一杯少冰美式，到付款前停下")
+        // 2) 付款步骤自动在支付前暂停，并向 StopWatch 推送 approval 卡片
+        await store.submitUserPrompt("确认支付这笔订单")
         #expect(store.pendingApproval?.category == .payment)
         let approvalID = try #require(store.pendingApproval?.id.uuidString)
         let sentLines = await transport.receivedLines
         #expect(sentLines.contains { $0.contains(#""t":"approval""#) && $0.contains(approvalID) })
 
-        // 3) 模拟用户在 StopWatch 上按下黄色 A 键放行
+        // 3) 模拟用户在 StopWatch 上按下黄色 A 键放行（同帧未变化 -> 放行执行）
         await transport.pushEventToPhone(#"{"t":"approval_decision","id":"\#(approvalID)","decision":"allow_once"}"#)
         try await Task.sleep(for: .milliseconds(80))
         #expect(store.pendingApproval == nil)
         #expect(store.activePlan?.isFinished == true)
-        #expect(store.activePlan?.completedCount == 3)
+        #expect(store.activePlan?.completedCount == 1)
 
         // 4) 模拟在途动作时 BLE 突然断连 -> 立刻失败，校准失效，绝不重放
         await transport.setAutoReplyReceipts(false)

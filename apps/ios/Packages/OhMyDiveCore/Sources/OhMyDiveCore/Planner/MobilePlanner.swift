@@ -374,69 +374,98 @@ public struct HybridMobilePlanner: MobilePlanning {
 }
 
 /// 离线/端侧规划器：
-/// - 若已采集到真实屏幕 OCR 文字，优先直接基于真实文字生成总结与操作建议；
-/// - 内置外卖支付护栏演练与备忘录清单演练，确保无 API Key / App Store 2.1 审核环境随时可演示。
+/// - 仅在 Demo 演示模式下生成带虚拟动作的演练步骤（外卖支付护栏 / 备忘录输入），满足无硬件体验与 App Store 2.1 审核；
+/// - 在真实硬件（`.hardware`）或副驾（`.copilot`）模式下，绝不向物理执行器下发固定演示坐标，始终降级为只读指引（`action = nil`）；
+/// - 若已采集到真实屏幕 OCR 文字，直接结合画面文字生成端侧解读。
 public enum LocalRuleMobilePlanner {
     public static func plan(_ input: MobilePlanInput) -> MobilePlanOutput {
         let lower = input.goal.lowercased()
 
-        if lower.contains("买") || lower.contains("点一杯") || lower.contains("下单") || lower.contains("支付") || lower.contains("美式") {
-            return MobilePlanOutput(
-                planTitle: "外卖点单（付款前自动停）",
-                reply: "已规划外卖点单流程，到达「确认支付 ¥38.00」前会自动停下等待你确认。",
-                steps: [
-                    PlanStep(
-                        title: "唤起 Spotlight 打开外卖 App",
-                        detail: "发送 Cmd+Space 搜索并打开美团外卖",
-                        action: .hotkey(keys: ["cmd", "space"]),
-                        targetApp: "美团外卖"
-                    ),
-                    PlanStep(
-                        title: "选择商品并加入购物车",
-                        detail: "视觉定位「少冰美式」并点击加入购物车",
-                        action: .tap(xNorm: 0.78, yNorm: 0.64, label: "选规格/加购"),
-                        targetApp: "美团外卖",
-                        targetLabel: "选规格/加购"
-                    ),
-                    PlanStep(
-                        title: "停在付款按钮前等待确认",
-                        detail: "准备点击「确认支付 ¥38.00」",
-                        action: .tap(xNorm: 0.80, yNorm: 0.92, label: "确认支付 ¥38.00"),
-                        targetApp: "美团外卖",
-                        targetLabel: "确认支付 ¥38.00"
-                    )
-                ],
-                source: .offlineDemo
-            )
+        // 安全边界：内置固定坐标演示剧本只允许在 Demo 虚拟屏模式执行，绝不发往真实 ESP32 硬件通道
+        if input.mode == .demo {
+            if lower.contains("买") || lower.contains("点一杯") || lower.contains("下单") || lower.contains("支付") || lower.contains("美式") {
+                return MobilePlanOutput(
+                    planTitle: "外卖点单（付款前自动停）",
+                    reply: "已规划外卖点单流程，到达「确认支付 ¥38.00」前会自动停下等待你确认。",
+                    steps: [
+                        PlanStep(
+                            title: "唤起 Spotlight 打开外卖 App",
+                            detail: "发送 Cmd+Space 搜索并打开美团外卖",
+                            action: .hotkey(keys: ["cmd", "space"]),
+                            targetApp: "美团外卖"
+                        ),
+                        PlanStep(
+                            title: "选择商品并加入购物车",
+                            detail: "视觉定位「少冰美式」并点击加入购物车",
+                            action: .tap(xNorm: 0.78, yNorm: 0.64, label: "选规格/加购"),
+                            targetApp: "美团外卖",
+                            targetLabel: "选规格/加购"
+                        ),
+                        PlanStep(
+                            title: "停在付款按钮前等待确认",
+                            detail: "准备点击「确认支付 ¥38.00」",
+                            action: .tap(xNorm: 0.80, yNorm: 0.92, label: "确认支付 ¥38.00"),
+                            targetApp: "美团外卖",
+                            targetLabel: "确认支付 ¥38.00"
+                        )
+                    ],
+                    source: .offlineDemo
+                )
+            }
+
+            if lower.contains("备忘录") || lower.contains("清单") || lower.contains("note") {
+                return MobilePlanOutput(
+                    planTitle: "新建备忘录并写入内容",
+                    reply: "已规划备忘录新建与文字输入步骤。",
+                    steps: [
+                        PlanStep(
+                            title: "打开系统备忘录",
+                            detail: "通过 Cmd+Space 搜索“备忘录”并打开",
+                            action: .hotkey(keys: ["cmd", "space"]),
+                            targetApp: "备忘录"
+                        ),
+                        PlanStep(
+                            title: "点击右下角新建按钮",
+                            detail: "定位右下角新建图标 (0.89, 0.91)",
+                            action: .tap(xNorm: 0.89, yNorm: 0.91, label: "新建备忘录"),
+                            targetApp: "备忘录",
+                            targetLabel: "新建备忘录"
+                        ),
+                        PlanStep(
+                            title: "输入中文清单内容",
+                            detail: "写入「购物清单：牛奶、鸡蛋、咖啡」",
+                            action: .typeText(text: "购物清单\n牛奶\n鸡蛋\n咖啡", strategy: input.textInputStrategy),
+                            targetApp: "备忘录",
+                            targetLabel: "正文输入框"
+                        )
+                    ],
+                    source: .offlineDemo
+                )
+            }
         }
 
-        if lower.contains("备忘录") || lower.contains("清单") || lower.contains("note") {
+        if input.mode == .hardware {
+            let screenHint = input.screenLines.isEmpty
+                ? "请先在设置中填写 API Key 并开启屏幕共享，再使用伴侣硬件自动操作。"
+                : "已读取当前屏幕 \(input.screenLines.count) 行文字（\(String(ScreenOCRFormatter.plainPreview(input.screenLines, maxLines: 4).prefix(60)))）。未配置云端 AI 规划时，硬件模式不会执行固定演示坐标，已自动降级为只读指引。"
             return MobilePlanOutput(
-                planTitle: "新建备忘录并写入内容",
-                reply: "已规划备忘录新建与文字输入步骤。",
+                planTitle: "硬件模式只读指引（未启用云端规划）",
+                reply: screenHint,
                 steps: [
                     PlanStep(
-                        title: "打开系统备忘录",
-                        detail: "通过 Cmd+Space 搜索“备忘录”并打开",
-                        action: .hotkey(keys: ["cmd", "space"]),
-                        targetApp: "备忘录"
+                        title: "已阻止离线演示动作下发硬件",
+                        detail: "为防固定坐标误触真机，需配置大模型 API Key 后才能生成真实屏幕操作",
+                        action: nil,
+                        targetApp: "当前屏幕"
                     ),
                     PlanStep(
-                        title: "点击右下角新建按钮",
-                        detail: "定位右下角新建图标 (0.89, 0.91)",
-                        action: .tap(xNorm: 0.89, yNorm: 0.91, label: "新建备忘录"),
-                        targetApp: "备忘录",
-                        targetLabel: "新建备忘录"
-                    ),
-                    PlanStep(
-                        title: "输入中文清单内容",
-                        detail: "写入「购物清单：牛奶、鸡蛋、咖啡」",
-                        action: .typeText(text: "购物清单\n牛奶\n鸡蛋\n咖啡", strategy: input.textInputStrategy),
-                        targetApp: "备忘录",
-                        targetLabel: "正文输入框"
+                        title: "参考指引手动操作或切换 Demo 模式体验",
+                        detail: "目标：\(input.goal)",
+                        action: nil,
+                        targetApp: "当前屏幕"
                     )
                 ],
-                source: .offlineDemo
+                source: input.screenLines.isEmpty ? .offlineDemo : .onDeviceVision
             )
         }
 
