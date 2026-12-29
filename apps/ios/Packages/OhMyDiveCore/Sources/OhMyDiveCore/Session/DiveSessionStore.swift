@@ -622,14 +622,21 @@ public final class DiveSessionStore {
             }
 
         case let .physicalEmergencyStop(source):
+            latestESP32Status = latestESP32Status?.withEmergencyStopped(true)
+            blePhase = .handshaking
+            guard !hardwareEmergencyStopped || isExecuting else { return }
             hardwareEmergencyStopped = true
             let reason = source == "hardware_button"
                 ? "已在 StopWatch 按下蓝色 B 键物理急停，所有硬件输出已锁死。"
                 : "收到 ESP32 急停事件，任务已中止。"
-            await emergencyStopAll(reason: reason)
+            await stopCurrentSession(reason: reason, sendToActuator: false, markHardwareStopped: true)
 
         case .physicalResumed:
             hardwareEmergencyStopped = false
+            latestESP32Status = latestESP32Status?.withEmergencyStopped(false)
+            if latestESP32Status?.isReadyForHIDInput == true {
+                blePhase = .connected
+            }
             statusBanner = "StopWatch 已解除急停，恢复待命"
 
         case let .physicalApprovalDecision(id, decision):
@@ -648,7 +655,11 @@ public final class DiveSessionStore {
             hardwareStatus.channel = "蓝牙已断开"
             calibration.passed = false
             if isExecuting || cancelledCount > 0 {
-                await emergencyStopAll(reason: "与 ESP32 StopWatch 蓝牙连接断开，已中止当前任务（绝不自动重放未确认动作）。")
+                await stopCurrentSession(
+                    reason: "与 ESP32 StopWatch 蓝牙连接断开，已中止当前任务（绝不自动重放未确认动作）。",
+                    sendToActuator: false,
+                    markHardwareStopped: false
+                )
             } else {
                 statusBanner = "与 ESP32 StopWatch 蓝牙连接已断开，重连后需重新确认校准"
             }
@@ -1096,12 +1107,19 @@ public final class DiveSessionStore {
     }
 
     public func emergencyStopAll(reason: String = "已紧急停止当前任务并释放硬件控制。") async {
+        await stopCurrentSession(reason: reason, sendToActuator: true, markHardwareStopped: true)
+    }
+
+    private func stopCurrentSession(
+        reason: String,
+        sendToActuator: Bool,
+        markHardwareStopped: Bool
+    ) async {
         let completedTitles = activePlan?.steps.filter { $0.state == .done }.map(\.title) ?? []
         activeTurnGeneration = harness.interruptCurrent(reason: reason, executedActions: completedTitles)
-        await actuator.emergencyStop()
-        await mockActuator.emergencyStop()
-        if esp32Actuator != nil {
+        if markHardwareStopped && esp32Actuator != nil {
             hardwareEmergencyStopped = true
+            latestESP32Status = latestESP32Status?.withEmergencyStopped(true)
         }
         pendingApproval = nil
         pendingApprovalObservation = nil
@@ -1129,6 +1147,10 @@ public final class DiveSessionStore {
         messages.append(ChatEntry(role: .system, text: reason))
         statusBanner = reason
         syncLiveActivity()
+        if sendToActuator {
+            await actuator.emergencyStop()
+        }
+        await mockActuator.emergencyStop()
         await mockActuator.resetEmergencyStop()
     }
 
@@ -1355,7 +1377,13 @@ public final class DiveSessionStore {
                 syncLiveActivity()
                 return true
             } catch {
-                await emergencyStopAll(reason: "执行中断：\(error.localizedDescription)")
+                guard generation == activeTurnGeneration else { return false }
+                let isHardwareStopped = (error as? HardwareActuatorError) == .emergencyStopped
+                await stopCurrentSession(
+                    reason: "执行中断：\(error.localizedDescription)",
+                    sendToActuator: !isHardwareStopped,
+                    markHardwareStopped: true
+                )
                 return false
             }
         } else {

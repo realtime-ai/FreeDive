@@ -111,8 +111,10 @@ final class BLEHardwareManager: NSObject, ESP32ByteTransport {
     private var central: CBCentralManager?
     private var peripheral: CBPeripheral?
     private var commandChar: CBCharacteristic?
+    private var notifyChar: CBCharacteristic?
     private var notifySubscribed: Bool = false
     private var actuator: ESP32TransportActuator?
+    private var handshakeTask: Task<Void, Never>?
 
     // 严格 FIFO 字节消费管线，确保 BLE Notify 分包按原始到达顺序进入 ESP32LineAssembler
     private var incomingContinuation: AsyncStream<Data>.Continuation?
@@ -185,9 +187,12 @@ final class BLEHardwareManager: NSObject, ESP32ByteTransport {
     }
 
     private func resetLinkState() {
+        handshakeTask?.cancel()
+        handshakeTask = nil
         isConnected = false
         notifySubscribed = false
         commandChar = nil
+        notifyChar = nil
         if let actuator {
             Task { await actuator.handleDisconnect() }
         }
@@ -198,26 +203,66 @@ final class BLEHardwareManager: NSObject, ESP32ByteTransport {
         let cmdService = CBUUID(string: ESP32BLEContract.commandServiceUUID)
         let hidService = CBUUID(string: ESP32BLEContract.standardHIDServiceUUID)
 
-        // iOS 蓝牙设置里已配对的 HID 外设会被系统自动接管连接并停止广播，必须先从已连接列表找回
-        let alreadyConnected = central.retrieveConnectedPeripherals(withServices: [cmdService, hidService])
-        if let existing = alreadyConnected.first(where: { ($0.name ?? "").localizedCaseInsensitiveContains("OhMyDive") })
-            ?? alreadyConnected.first {
+        // 1. 优先按专属 128-bit GATT 命令服务查找已被 iOS 系统自动连上的 OhMyDive Click（绝不误连其它蓝牙键鼠）
+        let cmdConnected = central.retrieveConnectedPeripherals(withServices: [cmdService])
+        if let existing = cmdConnected.first(where: { ($0.name ?? "").localizedCaseInsensitiveContains("OhMyDive") })
+            ?? cmdConnected.first {
             connect(to: existing)
             return
         }
 
-        // 未建立系统连接时，不限 128-bit 服务过滤（ESP32 Legacy ADV 仅广播 0x1812 + 设备名）
+        // 2. 兜底在已连接 HID 外设中仅按名称精准匹配 OhMyDive
+        let hidConnected = central.retrieveConnectedPeripherals(withServices: [hidService])
+        if let existing = hidConnected.first(where: { ($0.name ?? "").localizedCaseInsensitiveContains("OhMyDive") }) {
+            connect(to: existing)
+            return
+        }
+
+        // 3. 未建立系统连接时，不限 128-bit 服务过滤（ESP32 Legacy ADV 仅广播 0x1812 + 设备名）
         store?.updateBLEPhase(.scanning)
         central.scanForPeripherals(withServices: nil, options: [CBCentralManagerScanOptionAllowDuplicatesKey: false])
     }
 
     private func connect(to target: CBPeripheral) {
         central?.stopScan()
+        handshakeTask?.cancel()
+        handshakeTask = nil
         peripheral = target
         discoveredName = target.name ?? "OhMyDive Click (ESP32-S3)"
         target.delegate = self
         store?.updateBLEPhase(.connecting)
         central?.connect(target, options: nil)
+    }
+
+    /// 订阅就绪且命令特征已找到后发起带退避重试的 `status` 握手，解决 App 重开时 CCCD 订阅与首包竞态导致卡在「正在握手」的问题。
+    private func startHandshakeIfReady() {
+        guard isConnected,
+              peripheral?.state == .connected,
+              commandChar != nil,
+              notifySubscribed,
+              let actuator,
+              handshakeTask == nil else {
+            return
+        }
+
+        handshakeTask = Task { @MainActor [weak self] in
+            defer { self?.handshakeTask = nil }
+            await actuator.markLinkConnected()
+            do {
+                _ = try await actuator.performHandshakeWithRetry(
+                    maxAttempts: 4,
+                    initialDelayMs: 120,
+                    retryDelayMs: 400
+                )
+            } catch is CancellationError {
+                return
+            } catch {
+                guard let self, self.isConnected, self.peripheral?.state == .connected else { return }
+                if await actuator.currentStatus == nil {
+                    self.store?.statusBanner = "蓝牙已连接，但表盘状态握手超时，请点「重新扫描」或确认 StopWatch 保持亮屏。"
+                }
+            }
+        }
     }
 }
 
@@ -238,9 +283,12 @@ extension BLEHardwareManager: @preconcurrency CBCentralManagerDelegate, @preconc
     }
 
     func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
+        handshakeTask?.cancel()
+        handshakeTask = nil
         isConnected = true
         notifySubscribed = false
         commandChar = nil
+        notifyChar = nil
         store?.updateBLEPhase(.handshaking)
         peripheral.discoverServices([CBUUID(string: ESP32BLEContract.commandServiceUUID)])
     }
@@ -262,40 +310,61 @@ extension BLEHardwareManager: @preconcurrency CBCentralManagerDelegate, @preconc
     }
 
     func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: Error?) {
-        guard let services = peripheral.services else { return }
-        for service in services where service.uuid == CBUUID(string: ESP32BLEContract.commandServiceUUID) {
-            peripheral.discoverCharacteristics(
-                [
-                    CBUUID(string: ESP32BLEContract.commandWriteCharUUID),
-                    CBUUID(string: ESP32BLEContract.telemetryNotifyCharUUID)
-                ],
-                for: service
-            )
+        if let error {
+            store?.statusBanner = "发现 StopWatch 蓝牙服务失败：\(error.localizedDescription)"
+            return
         }
+        let targetUUID = CBUUID(string: ESP32BLEContract.commandServiceUUID)
+        guard let services = peripheral.services,
+              let cmdService = services.first(where: { $0.uuid == targetUUID }) else {
+            store?.statusBanner = "已连上蓝牙设备，但未发现 OhMyDive 控制服务，请确认连接的是 OhMyDive Click。"
+            return
+        }
+        peripheral.discoverCharacteristics(
+            [
+                CBUUID(string: ESP32BLEContract.commandWriteCharUUID),
+                CBUUID(string: ESP32BLEContract.telemetryNotifyCharUUID)
+            ],
+            for: cmdService
+        )
     }
 
     func peripheral(_ peripheral: CBPeripheral, didDiscoverCharacteristicsFor service: CBService, error: Error?) {
+        if let error {
+            store?.statusBanner = "发现 StopWatch 蓝牙特征失败：\(error.localizedDescription)"
+            return
+        }
         guard let chars = service.characteristics else { return }
         for char in chars {
             if char.uuid == CBUUID(string: ESP32BLEContract.commandWriteCharUUID) {
                 commandChar = char
             } else if char.uuid == CBUUID(string: ESP32BLEContract.telemetryNotifyCharUUID) {
-                peripheral.setNotifyValue(true, for: char)
+                notifyChar = char
             }
         }
+        guard let notifyChar else {
+            store?.statusBanner = "未找到 StopWatch 状态回传通道，请重新扫描连接。"
+            return
+        }
+        // App 重开时蓝牙连接若未断，特征可能已处于 notifying 状态；确保先收齐 commandChar 再发起订阅与握手
+        if notifyChar.isNotifying {
+            notifySubscribed = true
+            startHandshakeIfReady()
+        }
+        peripheral.setNotifyValue(true, for: notifyChar)
     }
 
     func peripheral(_ peripheral: CBPeripheral, didUpdateNotificationStateFor characteristic: CBCharacteristic, error: Error?) {
-        guard error == nil,
-              characteristic.uuid == CBUUID(string: ESP32BLEContract.telemetryNotifyCharUUID),
-              characteristic.isNotifying else {
+        guard characteristic.uuid == CBUUID(string: ESP32BLEContract.telemetryNotifyCharUUID) else {
             return
         }
-        notifySubscribed = true
-        if let actuator {
-            Task {
-                _ = try? await actuator.handleConnectedAndSubscribed()
-            }
+        if let error {
+            store?.statusBanner = "订阅 StopWatch 状态通道失败：\(error.localizedDescription)"
+            return
+        }
+        notifySubscribed = characteristic.isNotifying
+        if notifySubscribed {
+            startHandshakeIfReady()
         }
     }
 

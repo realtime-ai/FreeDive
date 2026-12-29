@@ -25,6 +25,7 @@ private actor FakeESP32Transport: ESP32ByteTransport {
     )
 
     var autoReplyReceipts: Bool = true
+    var dropStatusRepliesRemaining: Int = 0
     var rxAssembler = ESP32LineAssembler()
     var receivedLines: [String] = []
     var rawWriteChunkCount: Int = 0
@@ -43,6 +44,10 @@ private actor FakeESP32Transport: ESP32ByteTransport {
 
     func setAutoReplyReceipts(_ value: Bool) {
         self.autoReplyReceipts = value
+    }
+
+    func setDropStatusReplies(_ count: Int) {
+        self.dropStatusRepliesRemaining = count
     }
 
     func setLinkConnected(_ value: Bool) {
@@ -79,6 +84,10 @@ private actor FakeESP32Transport: ESP32ByteTransport {
 
         switch type {
         case "status":
+            if dropStatusRepliesRemaining > 0 {
+                dropStatusRepliesRemaining -= 1
+                return
+            }
             let payload = """
             {"t":"status","product":"\(status.product)","hw":"\(status.hardware)","ble_connected":\(status.bleConnected),"ble_encrypted":\(status.bleEncrypted),"hid_ready":\(status.hidReady),"gatt_sub":\(status.gattSubscribed),"emergency_stopped":\(status.emergencyStopped),"wifi":\(status.wifiConnected),"battery":\(status.battery),"actions":\(status.actionsSent),"heap":\(status.freeHeap)}
             """
@@ -244,6 +253,69 @@ struct ESP32LiveHarnessTests {
         try await actuator.resumeFromEmergencyStop()
         let ok = try await actuator.execute(.home)
         #expect(ok.accepted == true)
+    }
+
+    @Test("4b. 实体急停不回声锁死，App 发起急停只发一次，恢复后可继续输入")
+    @MainActor
+    func sessionDoesNotEchoEmergencyStop() async throws {
+        let (transport, actuator) = await makeConnectedPair(requiresCalibration: false)
+        _ = try await actuator.handleConnectedAndSubscribed()
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = DiveSessionStore(bridge: AppGroupBridge(directory: directory))
+        await store.attachESP32Actuator(actuator)
+
+        await transport.pushEventToPhone(#"{"t":"emergency_stop","source":"hardware_button"}"#)
+        for _ in 0..<50 where !store.hardwareEmergencyStopped {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(store.hardwareEmergencyStopped)
+        #expect(store.latestESP32Status?.emergencyStopped == true)
+        #expect(await transport.receivedLines.count == 1)
+        await #expect(throws: HardwareActuatorError.emergencyStopped) {
+            _ = try await actuator.execute(.home)
+        }
+
+        await transport.pushEventToPhone(#"{"t":"resumed","source":"hardware_button"}"#)
+        for _ in 0..<50 where store.hardwareEmergencyStopped {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(!store.hardwareEmergencyStopped)
+        #expect(store.blePhase == .connected)
+        let receipt = try await actuator.execute(.home)
+        #expect(receipt.accepted)
+
+        await store.emergencyStopAll()
+        try await Task.sleep(for: .milliseconds(30))
+        let stops = await transport.receivedLines.filter { $0.contains(#""t":"emergency_stop""#) }
+        #expect(stops.count == 1)
+    }
+
+    @Test("4c. 重开 App 首包 status 丢包时自动退避重试握手，不再卡死在「正在握手」")
+    @MainActor
+    func relaunchHandshakeRetriesWhenFirstStatusDrops() async throws {
+        let (transport, actuator) = await makeConnectedPair(receiptTimeoutMs: 120, requiresCalibration: false)
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = DiveSessionStore(bridge: AppGroupBridge(directory: directory))
+        await store.attachESP32Actuator(actuator)
+
+        // 模拟重开 App 时前 2 次 status 回复因 ESP32 CCCD 尚未就绪被丢弃，第 3 次恢复
+        await transport.setDropStatusReplies(2)
+        let status = try await actuator.performHandshakeWithRetry(
+            maxAttempts: 4,
+            initialDelayMs: 10,
+            retryDelayMs: 25
+        )
+        #expect(status.isReadyForHIDInput == true)
+        #expect(await actuator.isConnected == true)
+
+        for _ in 0..<50 where store.blePhase != .connected {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(store.blePhase == .connected)
+        let statusRequests = await transport.receivedLines.filter { $0.contains(#""t":"status""#) }
+        #expect(statusRequests.count == 3)
     }
 
     @Test("5. 物理 A 键远程高危放行 + 断连零重放与重连恢复（全链路 DiveSessionStore）")

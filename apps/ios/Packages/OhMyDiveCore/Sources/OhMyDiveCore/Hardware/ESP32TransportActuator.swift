@@ -114,6 +114,51 @@ public actor ESP32TransportActuator: HardwareActuator {
         return try await requestStatus()
     }
 
+    /// 真机 App 重开/重连握手：先标记链路活跃，并在首次 `status` 因 CCCD 订阅竞态丢包或超时时自动重试，
+    /// 避免界面卡死在「正在握手」；若期间已收到表盘主动推送的 `status`，则立即返回就绪状态。
+    public func performHandshakeWithRetry(
+        maxAttempts: Int = 4,
+        initialDelayMs: Int = 120,
+        retryDelayMs: Int = 400
+    ) async throws -> ESP32DeviceStatus {
+        assembler.reset()
+        linkAlive = true
+        let attempts = max(1, maxAttempts)
+        var lastError: any Error = HardwareActuatorError.receiptTimeout(commandId: "status")
+
+        if initialDelayMs > 0 {
+            try? await Task.sleep(for: .milliseconds(initialDelayMs))
+        }
+        if let existing = latestStatus, await isLinkOnline() {
+            return existing
+        }
+
+        for attempt in 0..<attempts {
+            try Task.checkCancellation()
+            guard await isLinkOnline() else {
+                throw HardwareActuatorError.disconnected
+            }
+            if let existing = latestStatus {
+                return existing
+            }
+            do {
+                return try await requestStatus()
+            } catch {
+                lastError = error
+                if let existing = latestStatus, await isLinkOnline() {
+                    return existing
+                }
+                if case HardwareActuatorError.disconnected = error {
+                    throw error
+                }
+                if attempt + 1 < attempts, retryDelayMs > 0 {
+                    try? await Task.sleep(for: .milliseconds(retryDelayMs * (attempt + 1)))
+                }
+            }
+        }
+        throw lastError
+    }
+
     /// 仅标记链路已连上（尚未发送 status 握手时使用）。
     public func markLinkConnected() {
         assembler.reset()
