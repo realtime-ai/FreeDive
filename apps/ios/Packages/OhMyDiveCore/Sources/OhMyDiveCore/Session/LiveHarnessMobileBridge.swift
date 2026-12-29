@@ -74,7 +74,7 @@ public final class MobileActionExecutor: DeviceActionExecuting {
 
     /// 把 `LiveHarness.AgentAction`（0...1000 归一化网格）映射为 `HardwareAction`（0.0...1.0）。
     /// 任何桌面专属或依赖 AX 控件编号的动作一律拒绝。
-    public static func translate(
+    public nonisolated static func translate(
         _ action: AgentAction,
         textInputStrategy: TextInputStrategy = .hidUnicode
     ) throws -> HardwareAction {

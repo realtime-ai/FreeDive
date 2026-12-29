@@ -3,22 +3,31 @@ import SwiftUI
 
 public struct HardwareView: View {
     @Bindable private var store: DiveSessionStore
+    private let onLaunchDemoTask: ((String) -> Void)?
     @State private var ripple1Scale: CGFloat = 0.35
     @State private var ripple1Opacity: Double = 0.0
     @State private var ripple2Scale: CGFloat = 0.35
     @State private var ripple2Opacity: Double = 0.0
     @State private var dialPulse: Bool = false
 
-    public init(store: DiveSessionStore) {
+    public init(store: DiveSessionStore, onLaunchDemoTask: ((String) -> Void)? = nil) {
         self.store = store
+        self.onLaunchDemoTask = onLaunchDemoTask
     }
 
     public var body: some View {
         ScrollView(showsIndicators: false) {
             VStack(alignment: .leading, spacing: 14) {
                 stopWatchDigitalTwinCard
+                if let espStatus = store.latestESP32Status {
+                    esp32ChannelStatusCard(espStatus)
+                }
                 telemetryStrip
                 demoModeToggleCard
+                if store.mode == .demo {
+                    virtualDemoPhoneCanvas
+                        .transition(.move(edge: .top).combined(with: .opacity))
+                }
                 precisionCalibrationArena
                 onboardingStepsCard
             }
@@ -53,7 +62,7 @@ public struct HardwareView: View {
         let dialBadgeText: String = {
             if store.hardwareEmergencyStopped { return "物理急停锁定" }
             if store.mode == .hardware {
-                return store.hardwareStatus.isConnected ? "HID 0x0D 就绪" : "等待蓝牙连接"
+                return store.hardwareStatus.isConnected ? "HID 0x0D 就绪" : store.blePhase.displayText
             }
             return store.mode == .demo ? "仿真器运行中" : "等待蓝牙配对"
         }()
@@ -65,7 +74,7 @@ public struct HardwareView: View {
                         .font(.system(size: 15.5, weight: .bold))
                     Text(store.hardwareStatus.isConnected
                          ? "M5Stack StopWatch · \(store.hardwareStatus.channel)"
-                         : "尚未连接实体 StopWatch · 可开启下方 Demo 演练")
+                         : "\(store.blePhase.displayText) · 可开启下方 Demo 演练")
                         .font(.system(size: 11.5))
                         .foregroundStyle(.secondary)
                 }
@@ -80,27 +89,23 @@ public struct HardwareView: View {
 
             // Realistic round M5Stack StopWatch render with Yellow Button A & Blue Button B
             ZStack {
-                // Soft ambient glow under watch
                 Circle()
                     .fill(ringColor.opacity(dialPulse ? 0.28 : 0.14))
                     .frame(width: 176, height: 176)
                     .blur(radius: 18)
 
-                // Top-right Yellow Button A (Approval / Test Tap)
                 RoundedRectangle(cornerRadius: 4, style: .continuous)
                     .fill(LinearGradient(colors: [Color(red: 0.99, green: 0.78, blue: 0.15), Color(red: 0.85, green: 0.56, blue: 0.04)], startPoint: .top, endPoint: .bottom))
                     .frame(width: 14, height: 28)
                     .rotationEffect(.degrees(-32))
                     .offset(x: 72, y: -44)
 
-                // Bottom-right Blue Button B (Physical Emergency Stop)
                 RoundedRectangle(cornerRadius: 4, style: .continuous)
                     .fill(LinearGradient(colors: [DiveTheme.luminousCyan, DiveTheme.royalBlue], startPoint: .top, endPoint: .bottom))
                     .frame(width: 14, height: 28)
                     .rotationEffect(.degrees(32))
                     .offset(x: 72, y: 44)
 
-                // Brushed dark metal outer bezel
                 Circle()
                     .fill(
                         LinearGradient(
@@ -112,18 +117,15 @@ public struct HardwareView: View {
                     .frame(width: 154, height: 154)
                     .shadow(color: .black.opacity(0.45), radius: 14, y: 6)
 
-                // 466x466 Circular AMOLED face
                 Circle()
                     .fill(Color(red: 0.028, green: 0.078, blue: 0.180))
                     .frame(width: 138, height: 138)
 
-                // Luminous outer status ring inside AMOLED
                 Circle()
                     .strokeBorder(ringColor, lineWidth: 3.5)
                     .frame(width: 128, height: 128)
                     .shadow(color: ringColor.opacity(0.65), radius: 6)
 
-                // Dial interior content
                 VStack(spacing: 5) {
                     HStack(spacing: 6) {
                         Text(store.hardwareStatus.isConnected ? "BLE✓" : "BLE…")
@@ -134,7 +136,8 @@ public struct HardwareView: View {
                     .font(.system(size: 9.5, weight: .bold, design: .monospaced))
 
                     Text(dialBadgeText)
-                        .font(.system(size: 10, weight: .bold))
+                        .font(.system(size: 9.5, weight: .bold))
+                        .lineLimit(1)
                         .padding(.horizontal, 8)
                         .padding(.vertical, 3)
                         .background(ringColor, in: Capsule())
@@ -194,6 +197,51 @@ public struct HardwareView: View {
             }
         }
         .diveCard(cornerRadius: 22, padding: 16)
+    }
+
+    // MARK: - Per-Channel BLE HID Subscription Diagnostics
+
+    private func esp32ChannelStatusCard(_ status: ESP32DeviceStatus) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("BLE HID 通道订阅状态")
+                .font(.system(size: 12.5, weight: .bold))
+                .foregroundStyle(.secondary)
+
+            HStack(spacing: 7) {
+                channelPill("加密", active: status.bleEncrypted)
+                channelPill("触控 0x0D", active: status.subTouch ?? status.hidReady)
+                channelPill("键盘", active: status.subKeyboard ?? status.hidReady)
+                channelPill("Home", active: status.subConsumer ?? status.hidReady)
+            }
+
+            if status.needsAssistiveTouchHint {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(DiveTheme.amberWarn)
+                        .font(.system(size: 12))
+                    Text("检测到触控通道尚未订阅：请打开 iPhone「设置 → 辅助功能 → 触控 → 辅助触控 (AssistiveTouch)」，即可启用 0x0D 绝对坐标点击与滑动。")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.primary)
+                }
+                .padding(10)
+                .background(DiveTheme.amberWarn.opacity(0.14), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            }
+        }
+        .diveCard(cornerRadius: 18, padding: 14)
+    }
+
+    private func channelPill(_ title: String, active: Bool) -> some View {
+        HStack(spacing: 4) {
+            Circle()
+                .fill(active ? DiveTheme.aquaGlow : DiveTheme.amberWarn)
+                .frame(width: 6, height: 6)
+            Text(title)
+                .font(.system(size: 10.5, weight: .bold))
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 6)
+        .background((active ? DiveTheme.aquaGlow : DiveTheme.amberWarn).opacity(0.12), in: Capsule())
+        .foregroundStyle(active ? DiveTheme.aquaGlow : DiveTheme.amberWarn)
     }
 
     private var telemetryStrip: some View {
@@ -256,6 +304,165 @@ public struct HardwareView: View {
         .diveCard(cornerRadius: 18, padding: 13)
     }
 
+    // MARK: - Interactive Virtual Phone Demo Canvas (App Store Guideline 2.1)
+
+    private var virtualDemoPhoneCanvas: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("虚拟手机互动演示屏")
+                        .font(.system(size: 14, weight: .bold))
+                    Text(store.demoCanvas.currentScreenTitle)
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Text("Demo 闭环")
+                    .font(.system(size: 10, weight: .bold))
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(DiveTheme.amberWarn.opacity(0.18), in: Capsule())
+                    .foregroundStyle(DiveTheme.amberWarn)
+            }
+
+            GeometryReader { geo in
+                ZStack(alignment: .topLeading) {
+                    RoundedRectangle(cornerRadius: 18, style: .continuous)
+                        .fill(DiveTheme.abyssNight.opacity(0.92))
+
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack {
+                            Text("9:41")
+                                .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                .foregroundStyle(.white.opacity(0.75))
+                            Spacer()
+                            Capsule()
+                                .fill(Color.black)
+                                .frame(width: 58, height: 14)
+                            Spacer()
+                            Text("5G 100%")
+                                .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(DiveTheme.aquaGlow)
+                        }
+
+                        Text(store.demoCanvas.lastActionBadge)
+                            .font(.system(size: 11, weight: .bold))
+                            .foregroundStyle(DiveTheme.luminousCyan)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(DiveTheme.electricBlue.opacity(0.22), in: Capsule())
+
+                        if !store.demoCanvas.typedBuffer.isEmpty {
+                            Text(store.demoCanvas.typedBuffer)
+                                .font(.system(size: 11))
+                                .foregroundStyle(.white.opacity(0.9))
+                                .padding(8)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                .lineLimit(3)
+                        }
+
+                        Spacer()
+
+                        HStack {
+                            Text("模拟界面按钮")
+                                .font(.system(size: 10))
+                                .foregroundStyle(.white.opacity(0.5))
+                            Spacer()
+                            Text("确认支付 ¥38.00")
+                                .font(.system(size: 11, weight: .bold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 6)
+                                .background(
+                                    store.demoCanvas.highlightPaymentButton
+                                        ? AnyShapeStyle(DiveTheme.amberGradient)
+                                        : AnyShapeStyle(Color.white.opacity(0.14)),
+                                    in: Capsule()
+                                )
+                                .overlay(
+                                    Capsule()
+                                        .strokeBorder(
+                                            store.demoCanvas.highlightPaymentButton ? DiveTheme.amberWarn : .clear,
+                                            lineWidth: 1.5
+                                        )
+                                )
+                        }
+                    }
+                    .padding(12)
+
+                    if let pt = store.demoCanvas.lastTapPoint {
+                        let px = CGFloat(pt.x) * geo.size.width
+                        let py = CGFloat(pt.y) * geo.size.height
+                        ZStack {
+                            Circle()
+                                .stroke(DiveTheme.aquaGlow, lineWidth: 2)
+                                .frame(width: 28, height: 28)
+                            Circle()
+                                .fill(DiveTheme.luminousCyan)
+                                .frame(width: 10, height: 10)
+                        }
+                        .position(x: min(max(px, 16), geo.size.width - 16), y: min(max(py, 16), geo.size.height - 16))
+                        .animation(.spring(response: 0.3, dampingFraction: 0.7), value: store.demoCanvas.rippleSequence)
+                    }
+                }
+            }
+            .frame(height: 158)
+            .overlay(
+                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    .strokeBorder(DiveTheme.amberWarn.opacity(0.35), lineWidth: 1)
+            )
+
+            if !store.demoCanvas.actionLog.isEmpty {
+                VStack(alignment: .leading, spacing: 3) {
+                    ForEach(Array(store.demoCanvas.actionLog.suffix(3).enumerated()), id: \.offset) { _, line in
+                        Text(line)
+                            .font(.system(size: 10.5, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                }
+            }
+
+            HStack(spacing: 8) {
+                Button {
+                    let prompt = "帮我点一杯少冰美式，到确认支付前停下等我确认"
+                    if let onLaunchDemoTask {
+                        onLaunchDemoTask(prompt)
+                    } else {
+                        Task { await store.submitUserPrompt(prompt) }
+                    }
+                } label: {
+                    Text("演练付款拦截")
+                        .font(.system(size: 12, weight: .bold))
+                        .foregroundStyle(.white)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 9)
+                        .background(DiveTheme.amberGradient, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                }
+                .buttonStyle(TactileScaleButtonStyle())
+
+                Button {
+                    let prompt = "在备忘录新建“购物清单”，写入牛奶、鸡蛋、咖啡"
+                    if let onLaunchDemoTask {
+                        onLaunchDemoTask(prompt)
+                    } else {
+                        Task { await store.submitUserPrompt(prompt) }
+                    }
+                } label: {
+                    Text("演练备忘录输入")
+                        .font(.system(size: 12, weight: .bold))
+                        .foregroundStyle(.white)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 9)
+                        .background(DiveTheme.mintGradient, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                }
+                .buttonStyle(TactileScaleButtonStyle())
+            }
+        }
+        .diveCard(cornerRadius: 20, padding: 15)
+    }
+
     // MARK: - Precision Polar Radar Calibration Arena
 
     private var precisionCalibrationArena: some View {
@@ -290,13 +497,11 @@ public struct HardwareView: View {
                     .fill(DiveTheme.abyssNight.opacity(0.92))
                     .frame(height: 146)
 
-                // Radar concentric rings & crosshair
                 Circle().stroke(DiveTheme.luminousCyan.opacity(0.14), lineWidth: 1).frame(width: 116, height: 116)
                 Circle().stroke(DiveTheme.luminousCyan.opacity(0.20), lineWidth: 1).frame(width: 76, height: 76)
                 Rectangle().fill(DiveTheme.luminousCyan.opacity(0.14)).frame(height: 1).padding(.horizontal, 24)
                 Rectangle().fill(DiveTheme.luminousCyan.opacity(0.14)).frame(width: 1, height: 116)
 
-                // Dual hit ripples
                 Circle()
                     .stroke(DiveTheme.aquaGlow, lineWidth: 2)
                     .frame(width: 40, height: 40)
@@ -308,7 +513,6 @@ public struct HardwareView: View {
                     .scaleEffect(ripple2Scale)
                     .opacity(ripple2Opacity)
 
-                // Center bullseye target
                 ZStack {
                     Circle()
                         .stroke(store.calibration.passed ? DiveTheme.aquaGlow : DiveTheme.luminousCyan, lineWidth: 2.5)
@@ -350,8 +554,8 @@ public struct HardwareView: View {
                 .font(.system(size: 13.5, weight: .bold))
 
             setupStep(number: 1, title: "蓝牙配对「OhMyDive Click」", detail: "标准 BLE HID 复合外设，配对一次后自动加密回连。", done: store.hardwareStatus.isConnected)
-            setupStep(number: 2, title: "开启「辅助功能 → 缩放（1×）」", detail: "保持 1× 不放大即可激活 0x0D 原生绝对坐标，无小白点。", done: store.hardwareStatus.isConnected)
-            setupStep(number: 3, title: "测试靶心校准与实体 B 键急停", detail: "随时按下蓝色 B 键可立刻物理锁死输出并震动反馈。", done: store.calibration.passed)
+            setupStep(number: 2, title: "开启「辅助功能 → 触控 → 辅助触控」", detail: "真机验证需要开启 AssistiveTouch，iOS 才会订阅 0x0D 绝对坐标触控通道。", done: store.latestESP32Status?.subTouch ?? store.hardwareStatus.isConnected)
+            setupStep(number: 3, title: "测试靶心校准与实体 B 键急停", detail: "屏幕旋转后会自动要求重新校准；随时按蓝色 B 键可立刻物理锁死输出。", done: store.calibration.passed)
         }
         .diveCard(cornerRadius: 18, padding: 15)
     }

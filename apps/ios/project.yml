@@ -20,6 +20,7 @@ settings:
     CURRENT_PROJECT_VERSION: "1"
     TARGETED_DEVICE_FAMILY: "1,2"
     OHMYDIVE_APP_GROUP: group.cc.dot.ohmydive
+    CODE_SIGN_STYLE: Automatic
 
 targets:
   OhMyDive:
@@ -34,13 +35,24 @@ targets:
         CFBundleDisplayName: OhMyDive
         CFBundleDevelopmentRegion: zh-Hans
         CFBundleLocalizations: [zh-Hans, en]
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        "UISupportedInterfaceOrientations~ipad":
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationPortraitUpsideDown
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
         NSSupportsLiveActivities: true
         NSSupportsLiveActivitiesFrequentUpdates: true
-        UIBackgroundModes: [screen-capture, audio]
+        UIBackgroundModes: [screen-capture, audio, bluetooth-central]
         NSScreenCaptureUsageDescription: OhMyDive 在你手动开启屏幕共享期间接收当前屏幕画面，用于实时看屏指引与辅助操作。
         NSMicrophoneUsageDescription: OhMyDive 使用麦克风聆听你的语音指令，帮助你免提完成手机操作指引。
         NSSpeechRecognitionUsageDescription: OhMyDive 使用语音识别将你的口述指令转为任务步骤。
         NSBluetoothAlwaysUsageDescription: OhMyDive 通过标准蓝牙连接你的 ESP32 伴侣遥控硬件，用于无障碍与免提辅助操控。
+        NSBluetoothPeripheralUsageDescription: OhMyDive 通过蓝牙与 ESP32 伴侣遥控硬件同步状态与安全审批。
         ITSAppUsesNonExemptEncryption: false
     entitlements:
       path: App/OhMyDive.entitlements
@@ -74,4 +86,13 @@ targets:
       - package: OhMyDiveCore
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: cc.dot.ohmydive.widgets
+        PRODUCT_BUNDLE_IDENTIFIER: cc.dot.ohmydive.app.widgets
+
+schemes:
+  OhMyDive:
+    build:
+      targets:
+        OhMyDive: all
+        OhMyDiveWidgets: all
+    run:
+      config: Debug

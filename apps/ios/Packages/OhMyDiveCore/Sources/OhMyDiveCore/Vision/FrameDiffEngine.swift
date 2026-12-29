@@ -99,4 +99,35 @@ public struct FrameDiffEngine: Sendable {
         }
         return grid
     }
+
+    /// 从 iOS 27 ScreenCaptureKit 常见的 BiPlanar YUV (420v / 420f) 亮度平面直接抽样灰度网格（零 RGB 转换开销）。
+    public func sampleLumaGrid(fromYPlane bytes: [UInt8], width: Int, height: Int, bytesPerRow: Int) -> [UInt8] {
+        guard width > 0, height > 0, bytesPerRow >= width else { return [] }
+        var grid = [UInt8](repeating: 0, count: gridWidth * gridHeight)
+        for gy in 0..<gridHeight {
+            let sy = min(height - 1, (gy * height) / gridHeight)
+            let rowOffset = sy * bytesPerRow
+            for gx in 0..<gridWidth {
+                let sx = min(width - 1, (gx * width) / gridWidth)
+                let offset = rowOffset + sx
+                if offset < bytes.count {
+                    grid[gy * gridWidth + gx] = bytes[offset]
+                }
+            }
+        }
+        return grid
+    }
+
+    /// 计算量化后的 64-bit 画面感知哈希（跳过顶部状态栏行），供 LiveHarness 看门狗判定画面停滞/推进。
+    public func computeFrameHash(lumaGrid: [UInt8], skipTopRows: Int = 2) -> UInt64 {
+        guard !lumaGrid.isEmpty else { return 0 }
+        let startIndex = min(lumaGrid.count, max(0, skipTopRows) * gridWidth)
+        var hash: UInt64 = 0xcbf29ce484222325
+        for i in startIndex..<lumaGrid.count {
+            let bucket = UInt64(lumaGrid[i] >> 4) // 16 级量化吸收视频编码轻微噪点
+            hash ^= bucket
+            hash &*= 0x100000001b3
+        }
+        return hash
+    }
 }

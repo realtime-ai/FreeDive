@@ -5,7 +5,7 @@ import SwiftUI
 
 /// macOS 桌面端预览入口：
 /// - 默认模式：`swift run OhMyDivePreview` 启动真实可交互 iPhone 尺寸 SwiftUI 窗口；
-/// - 截图验收模式：`swift run OhMyDivePreview --snapshot <outDir>` 渲染 4 张真实 AppKit/SwiftUI 截图。
+/// - 截图验收模式：`swift run OhMyDivePreview --snapshot <outDir>` 渲染 6 张真实 AppKit/SwiftUI 截图。
 @main
 struct OhMyDivePreviewApp: App {
     @State private var store = DiveSessionStore()
@@ -40,7 +40,7 @@ struct OhMyDivePreviewApp: App {
         let s1 = DiveSessionStore()
         captureHosted(OhMyDiveRootView(store: s1), to: dir.appendingPathComponent("1-dive-home.png"))
 
-        // 2) Home with active Demo order & High-Risk Payment Approval card
+        // 2) Home with active Demo order, Global Status Banner & High-Risk Payment Approval card
         let s2 = DiveSessionStore()
         s2.mode = .demo
         s2.hasAcceptedScreenPrivacyConsent = true
@@ -48,6 +48,12 @@ struct OhMyDivePreviewApp: App {
         s2.recordCapturedFrame(sent: true, width: 540, height: 1170)
         s2.screenMetrics.framesSent = 14
         s2.screenMetrics.framesSkippedStatic = 82
+        s2.updateScreenOCR([
+            ScreenOCRLine(text: "美团外卖", box: ScreenNormRect(x: 0.1, y: 0.08, width: 0.3, height: 0.04)),
+            ScreenOCRLine(text: "少冰美式 ¥38.00", box: ScreenNormRect(x: 0.1, y: 0.45, width: 0.5, height: 0.05)),
+            ScreenOCRLine(text: "确认支付 ¥38.00", box: ScreenNormRect(x: 0.6, y: 0.88, width: 0.35, height: 0.06))
+        ])
+        s2.statusBanner = "高危操作已暂停：支付与财务操作"
         s2.pendingApproval = ApprovalRequest(
             category: .payment,
             appName: "美团外卖",
@@ -66,8 +72,9 @@ struct OhMyDivePreviewApp: App {
         )
         captureHosted(OhMyDiveRootView(store: s2), to: dir.appendingPathComponent("2-dive-approval.png"))
 
-        // 3) Skills Bento Gallery
+        // 3) Skills Bento Gallery (with custom skill delete button)
         let s3 = DiveSessionStore()
+        s3.addCustomSkill(title: "每日财报速读", prompt: "帮我总结当前屏幕里的财报核心数据", requiresHardware: false)
         captureHosted(
             ZStack {
                 OceanAtmosphereBackground()
@@ -80,9 +87,18 @@ struct OhMyDivePreviewApp: App {
             to: dir.appendingPathComponent("3-skills-bento.png")
         )
 
-        // 4) Hardware M5Stack StopWatch Digital Twin + Radar Calibration Arena
+        // 4) Hardware M5Stack StopWatch Digital Twin + Per-channel HID Diagnostics + Radar Calibration
         let s4 = DiveSessionStore()
         s4.mode = .hardware
+        s4.hardwareStatus.isConnected = true
+        s4.hardwareStatus.channel = "BLE HID 0x0D + GATT"
+        s4.hardwareStatus.batteryPercent = 92
+        s4.hardwareStatus.latencyMs = 18
+        s4.latestESP32Status = ESP32DeviceStatus(
+            bleConnected: true, bleEncrypted: true, hidReady: true,
+            subTouch: true, subKeyboard: true, subConsumer: true, subMouse: false,
+            gattSubscribed: true, emergencyStopped: false, battery: 92
+        )
         s4.calibration.passed = true
         s4.calibration.lastLatencyMs = 18
         captureHosted(
@@ -95,6 +111,39 @@ struct OhMyDivePreviewApp: App {
             }
             .environment(\.colorScheme, .dark),
             to: dir.appendingPathComponent("4-hardware-stopwatch.png")
+        )
+
+        // 5) Demo Virtual Phone Interactive Canvas
+        let s5 = DiveSessionStore()
+        s5.mode = .demo
+        s5.demoCanvas = DemoCanvasState(
+            currentScreenTitle: "美团外卖 · 高危拦截中",
+            lastTapPoint: ScreenNormPoint(x: 0.80, y: 0.85),
+            lastActionBadge: "待确认：确认支付 ¥38.00",
+            typedBuffer: "少冰美式 · 不加糖",
+            highlightPaymentButton: true,
+            rippleSequence: 2,
+            actionLog: ["• 快捷键 cmd+space (12ms)", "• 点击「选规格/加购」(18ms)", "🛡 拦截「确认支付 ¥38.00」等待确认"]
+        )
+        captureHosted(
+            ZStack {
+                OceanAtmosphereBackground()
+                VStack(spacing: 0) {
+                    Text("演示模式虚拟屏").font(.system(size: 18, weight: .bold)).padding(.top, 18).padding(.bottom, 6)
+                    HardwareView(store: s5)
+                }
+            }
+            .environment(\.colorScheme, .dark),
+            to: dir.appendingPathComponent("5-demo-canvas.png")
+        )
+
+        // 6) Settings Sheet with Keychain AI Configuration
+        let s6 = DiveSessionStore()
+        try? s6.saveAPIKey("sk-preview-key")
+        captureHosted(
+            SettingsSheet(store: s6, isDarkMode: .constant(true))
+                .environment(\.colorScheme, .dark),
+            to: dir.appendingPathComponent("6-settings-ai.png")
         )
     }
 

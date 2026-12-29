@@ -56,8 +56,8 @@ public enum HIDTouchMode: String, Codable, CaseIterable, Sendable, Identifiable 
 
     public var displayName: String {
         switch self {
-        case .digitizer0x0D: return "0x0D 绝对多点触控（需开缩放 1×）"
-        case .assistiveMouse: return "标准蓝牙鼠标兼容（需开 AssistiveTouch）"
+        case .digitizer0x0D: return "0x0D 绝对触控（需开辅助触控）"
+        case .assistiveMouse: return "标准蓝牙鼠标兼容（AssistiveTouch）"
         }
     }
 }
@@ -81,17 +81,172 @@ public struct CloudConfig: Codable, Equatable, Sendable {
     public var mqttHost: String
     public var mqttPort: UInt16
     public var useTLS: Bool
+    public var uploadFramesToCloud: Bool
 
     public init(
         endpoint: URL = URL(string: "https://ohmydive.dot.cc")!,
         mqttHost: String = "ohmydive.dot.cc",
         mqttPort: UInt16 = 8883,
-        useTLS: Bool = true
+        useTLS: Bool = true,
+        uploadFramesToCloud: Bool = false
     ) {
         self.endpoint = endpoint
         self.mqttHost = mqttHost
         self.mqttPort = mqttPort
         self.useTLS = useTLS
+        self.uploadFramesToCloud = uploadFramesToCloud
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case endpoint, mqttHost, mqttPort, useTLS, uploadFramesToCloud
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.endpoint = try c.decodeIfPresent(URL.self, forKey: .endpoint) ?? URL(string: "https://ohmydive.dot.cc")!
+        self.mqttHost = try c.decodeIfPresent(String.self, forKey: .mqttHost) ?? "ohmydive.dot.cc"
+        self.mqttPort = try c.decodeIfPresent(UInt16.self, forKey: .mqttPort) ?? 8883
+        self.useTLS = try c.decodeIfPresent(Bool.self, forKey: .useTLS) ?? true
+        self.uploadFramesToCloud = try c.decodeIfPresent(Bool.self, forKey: .uploadFramesToCloud) ?? false
+    }
+}
+
+/// 端侧直连大模型配置（API Key 单独存在 Keychain，绝不随普通设置明文落盘）。
+public struct AIConfig: Codable, Equatable, Sendable {
+    public var baseURL: String
+    public var model: String
+    public var sendScreenImage: Bool
+    public var enabled: Bool
+
+    public init(
+        baseURL: String = "https://api.deepseek.com/v1",
+        model: String = "deepseek-chat",
+        sendScreenImage: Bool = false,
+        enabled: Bool = true
+    ) {
+        self.baseURL = baseURL
+        self.model = model
+        self.sendScreenImage = sendScreenImage
+        self.enabled = enabled
+    }
+
+    public var chatCompletionsURL: URL? {
+        let trimmed = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let normalized = trimmed.hasSuffix("/") ? String(trimmed.dropLast()) : trimmed
+        if normalized.hasSuffix("/chat/completions") {
+            return URL(string: normalized)
+        }
+        return URL(string: "\(normalized)/chat/completions")
+    }
+}
+
+public struct ScreenNormPoint: Codable, Equatable, Sendable {
+    public var x: Double
+    public var y: Double
+
+    public init(x: Double, y: Double) {
+        self.x = min(max(x, 0.0), 1.0)
+        self.y = min(max(y, 0.0), 1.0)
+    }
+}
+
+public struct ScreenNormRect: Codable, Equatable, Sendable {
+    public var x: Double
+    public var y: Double
+    public var width: Double
+    public var height: Double
+
+    public init(x: Double, y: Double, width: Double, height: Double) {
+        self.x = x
+        self.y = y
+        self.width = width
+        self.height = height
+    }
+
+    public var midX: Double { x + width / 2.0 }
+    public var midY: Double { y + height / 2.0 }
+}
+
+/// 端侧 Apple Vision OCR 识别出的单行屏幕文字与归一化位置（左上角原点，0...1）。
+public struct ScreenOCRLine: Codable, Equatable, Sendable, Identifiable {
+    public let id: UUID
+    public let text: String
+    public let box: ScreenNormRect
+    public let confidence: Float
+
+    public init(
+        id: UUID = UUID(),
+        text: String,
+        box: ScreenNormRect,
+        confidence: Float = 1.0
+    ) {
+        self.id = id
+        self.text = text
+        self.box = box
+        self.confidence = confidence
+    }
+
+    public var centerThousandths: (x: Int, y: Int) {
+        (
+            Int((min(max(box.midX, 0.0), 1.0) * 1000.0).rounded()),
+            Int((min(max(box.midY, 0.0), 1.0) * 1000.0).rounded())
+        )
+    }
+}
+
+public enum BLEConnectionPhase: String, Codable, Equatable, Sendable {
+    case idle
+    case scanning
+    case connecting
+    case handshaking
+    case connected
+    case disconnected
+    case poweredOff
+    case unauthorized
+    case unsupported
+
+    public var displayText: String {
+        switch self {
+        case .idle: return "待扫描"
+        case .scanning: return "正在扫描 OhMyDive Click…"
+        case .connecting: return "正在连接蓝牙外设…"
+        case .handshaking: return "已连上蓝牙，正在握手 HID 状态…"
+        case .connected: return "蓝牙与 HID 已就绪"
+        case .disconnected: return "蓝牙已断开"
+        case .poweredOff: return "系统蓝牙未开启"
+        case .unauthorized: return "未授予蓝牙权限"
+        case .unsupported: return "当前设备不支持蓝牙"
+        }
+    }
+}
+
+/// 演示模式（Demo）虚拟手机画布实时状态，用于无硬件体验和 App Store 2.1 审核演示。
+public struct DemoCanvasState: Equatable, Sendable {
+    public var currentScreenTitle: String
+    public var lastTapPoint: ScreenNormPoint?
+    public var lastActionBadge: String
+    public var typedBuffer: String
+    public var highlightPaymentButton: Bool
+    public var rippleSequence: Int
+    public var actionLog: [String]
+
+    public init(
+        currentScreenTitle: String = "iPhone 主屏幕（演示画布）",
+        lastTapPoint: ScreenNormPoint? = nil,
+        lastActionBadge: String = "等待演示指令",
+        typedBuffer: String = "",
+        highlightPaymentButton: Bool = false,
+        rippleSequence: Int = 0,
+        actionLog: [String] = []
+    ) {
+        self.currentScreenTitle = currentScreenTitle
+        self.lastTapPoint = lastTapPoint
+        self.lastActionBadge = lastActionBadge
+        self.typedBuffer = typedBuffer
+        self.highlightPaymentButton = highlightPaymentButton
+        self.rippleSequence = rippleSequence
+        self.actionLog = actionLog
     }
 }
 

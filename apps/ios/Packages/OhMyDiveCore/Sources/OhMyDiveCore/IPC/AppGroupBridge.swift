@@ -1,6 +1,46 @@
 import Foundation
+#if os(iOS) && canImport(ActivityKit)
+import ActivityKit
 
-/// App、ReplayKit BroadcastExtension 与 WidgetExtension（灵动岛）之间的共享容器通信桥。
+/// 主 App 与 WidgetExtension 共享的灵动岛 / 锁屏实时活动数据结构。
+public struct OhMyDiveActivityAttributes: ActivityAttributes {
+    public struct ContentState: Codable, Hashable, Sendable {
+        public var stepSummary: String
+        public var completedSteps: Int
+        public var totalSteps: Int
+        public var needsApproval: Bool
+        public var approvalId: String?
+        public var approvalAppName: String?
+        public var approvalActionText: String?
+
+        public init(
+            stepSummary: String,
+            completedSteps: Int,
+            totalSteps: Int,
+            needsApproval: Bool = false,
+            approvalId: String? = nil,
+            approvalAppName: String? = nil,
+            approvalActionText: String? = nil
+        ) {
+            self.stepSummary = stepSummary
+            self.completedSteps = completedSteps
+            self.totalSteps = totalSteps
+            self.needsApproval = needsApproval
+            self.approvalId = approvalId
+            self.approvalAppName = approvalAppName
+            self.approvalActionText = approvalActionText
+        }
+    }
+
+    public var taskTitle: String
+
+    public init(taskTitle: String) {
+        self.taskTitle = taskTitle
+    }
+}
+#endif
+
+/// App 与 WidgetExtension（灵动岛）之间的共享容器通信桥。
 /// 遵循无文件锁原子写入（atomic write），避免扩展被挂起时触发 iOS 0xdead10cc 崩溃。
 public struct SharedLiveActivitySnapshot: Codable, Equatable, Sendable {
     public var taskTitle: String
@@ -44,6 +84,7 @@ public struct SharedApprovalAction: Codable, Equatable, Sendable {
 
 public struct AppGroupBridge: Sendable {
     public static let defaultGroupId = "group.cc.dot.ohmydive"
+    public static let extensionCommandDarwinNotification = "cc.dot.ohmydive.extensionCommand"
     public static let metricsFilename = "broadcast-metrics.json"
     public static let activityFilename = "live-activity.json"
     public static let approvalFilename = "approval-decision.json"
@@ -97,6 +138,7 @@ public struct AppGroupBridge: Sendable {
 
     public func writeApprovalDecision(_ decision: SharedApprovalAction) throws {
         try writeAtomic(decision, to: Self.approvalFilename)
+        Self.postExtensionCommandNotification()
     }
 
     public func consumeApprovalDecision() -> SharedApprovalAction? {
@@ -107,6 +149,7 @@ public struct AppGroupBridge: Sendable {
 
     public func signalStop() throws {
         try writeAtomic(["stoppedAt": Date().timeIntervalSince1970], to: Self.stopSignalFilename)
+        Self.postExtensionCommandNotification()
     }
 
     public func consumeStopSignal() -> Bool {
@@ -114,5 +157,16 @@ public struct AppGroupBridge: Sendable {
         guard FileManager.default.fileExists(atPath: url.path) else { return false }
         try? FileManager.default.removeItem(at: url)
         return true
+    }
+
+    public static func postExtensionCommandNotification() {
+        let center = CFNotificationCenterGetDarwinNotifyCenter()
+        CFNotificationCenterPostNotification(
+            center,
+            CFNotificationName(extensionCommandDarwinNotification as CFString),
+            nil,
+            nil,
+            true
+        )
     }
 }

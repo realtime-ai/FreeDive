@@ -5,11 +5,17 @@ public struct SettingsSheet: View {
     @Bindable private var store: DiveSessionStore
     @Binding private var isDarkMode: Bool
     @State private var hostDraft: String
+    @State private var baseURLDraft: String
+    @State private var modelDraft: String
+    @State private var apiKeyDraft: String = ""
+    @State private var connectionResult: String?
 
     public init(store: DiveSessionStore, isDarkMode: Binding<Bool> = .constant(true)) {
         self.store = store
         self._isDarkMode = isDarkMode
         self._hostDraft = State(initialValue: store.cloudConfig.mqttHost)
+        self._baseURLDraft = State(initialValue: store.aiConfig.baseURL)
+        self._modelDraft = State(initialValue: store.aiConfig.model)
     }
 
     public var body: some View {
@@ -22,7 +28,7 @@ public struct SettingsSheet: View {
                         .font(.system(size: 17, weight: .bold))
                     Spacer()
                     Button("完成") {
-                        applyHost()
+                        applyDrafts()
                         store.showSettingsSheet = false
                     }
                     .font(.system(size: 13.5, weight: .bold))
@@ -35,9 +41,131 @@ public struct SettingsSheet: View {
 
                 ScrollView(showsIndicators: false) {
                     VStack(alignment: .leading, spacing: 14) {
+                        // AI Model & Keychain API Key
+                        VStack(alignment: .leading, spacing: 12) {
+                            HStack {
+                                sectionTitle("AI 大模型配置（Keychain 加密）", icon: "sparkles", tint: DiveTheme.luminousCyan)
+                                Spacer()
+                                Text(store.hasAPIKey ? "Key 已安全保存" : "未配置 Key")
+                                    .font(.system(size: 10.5, weight: .bold))
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 3)
+                                    .background((store.hasAPIKey ? DiveTheme.aquaGlow : DiveTheme.amberWarn).opacity(0.16), in: Capsule())
+                                    .foregroundStyle(store.hasAPIKey ? DiveTheme.aquaGlow : DiveTheme.amberWarn)
+                            }
+
+                            Toggle("启用云端大模型规划", isOn: $store.aiConfig.enabled)
+                                .font(.system(size: 13.5, weight: .medium))
+                                .toggleStyle(.switch)
+                                .tint(DiveTheme.luminousCyan)
+
+                            Divider()
+
+                            HStack {
+                                Text("接口地址")
+                                    .font(.system(size: 13, weight: .medium))
+                                Spacer()
+                                TextField("https://api.deepseek.com/v1", text: $baseURLDraft)
+                                    .textFieldStyle(.plain)
+                                    .multilineTextAlignment(.trailing)
+                                    .font(.system(size: 12, design: .monospaced))
+                                    .foregroundStyle(DiveTheme.luminousCyan)
+                                    .onSubmit { applyDrafts() }
+                            }
+
+                            HStack {
+                                Text("模型名称")
+                                    .font(.system(size: 13, weight: .medium))
+                                Spacer()
+                                TextField("deepseek-chat", text: $modelDraft)
+                                    .textFieldStyle(.plain)
+                                    .multilineTextAlignment(.trailing)
+                                    .font(.system(size: 12, design: .monospaced))
+                                    .foregroundStyle(DiveTheme.luminousCyan)
+                                    .onSubmit { applyDrafts() }
+                            }
+
+                            Toggle("随请求附带屏幕截图（视觉模型）", isOn: $store.aiConfig.sendScreenImage)
+                                .font(.system(size: 13, weight: .medium))
+                                .toggleStyle(.switch)
+                                .tint(DiveTheme.aquaGlow)
+
+                            Divider()
+
+                            SecureField("输入 DeepSeek / OpenAI API Key…", text: $apiKeyDraft)
+                                .textFieldStyle(.plain)
+                                .font(.system(size: 12.5, design: .monospaced))
+                                .padding(10)
+                                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+
+                            HStack(spacing: 8) {
+                                Button {
+                                    applyDrafts()
+                                    do {
+                                        try store.saveAPIKey(apiKeyDraft)
+                                        apiKeyDraft = ""
+                                        connectionResult = "API Key 已加密保存至系统钥匙串"
+                                    } catch {
+                                        connectionResult = error.localizedDescription
+                                    }
+                                } label: {
+                                    Text("保存 Key")
+                                        .font(.system(size: 12, weight: .bold))
+                                        .foregroundStyle(.white)
+                                        .frame(maxWidth: .infinity)
+                                        .padding(.vertical, 8)
+                                        .background(DiveTheme.accentGradient, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                }
+                                .buttonStyle(TactileScaleButtonStyle())
+                                .disabled(apiKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+                                Button {
+                                    applyDrafts()
+                                    Task {
+                                        connectionResult = await store.testAIConnection()
+                                    }
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        if store.isTestingAIConnection {
+                                            ProgressView().controlSize(.mini)
+                                        }
+                                        Text("测试连接")
+                                    }
+                                    .font(.system(size: 12, weight: .bold))
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 8)
+                                    .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                    .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(DiveTheme.cardStroke, lineWidth: 1))
+                                }
+                                .buttonStyle(TactileScaleButtonStyle())
+                                .disabled(!store.hasAPIKey || store.isTestingAIConnection)
+
+                                if store.hasAPIKey {
+                                    Button {
+                                        try? store.clearAPIKey()
+                                        connectionResult = "已清除钥匙串中的 API Key"
+                                    } label: {
+                                        Image(systemName: "trash")
+                                            .font(.system(size: 12, weight: .bold))
+                                            .foregroundStyle(DiveTheme.crimsonStop)
+                                            .frame(width: 34, height: 32)
+                                            .background(DiveTheme.crimsonStop.opacity(0.14), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                    }
+                                    .buttonStyle(TactileScaleButtonStyle())
+                                }
+                            }
+
+                            if let result = connectionResult {
+                                Text(result)
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        .diveCard(cornerRadius: 18, padding: 15)
+
                         // Appearance & Cloud
                         VStack(alignment: .leading, spacing: 12) {
-                            sectionTitle("外观与云端服务", icon: "cloud.fill", tint: DiveTheme.luminousCyan)
+                            sectionTitle("外观与看屏采集", icon: "cloud.fill", tint: DiveTheme.luminousCyan)
 
                             Toggle("深海暗色主题", isOn: $isDarkMode)
                                 .font(.system(size: 13.5, weight: .medium))
@@ -47,7 +175,7 @@ public struct SettingsSheet: View {
                             Divider()
 
                             HStack {
-                                Text("云端地址")
+                                Text("云端网关")
                                     .font(.system(size: 13.5, weight: .medium))
                                 Spacer()
                                 TextField("ohmydive.dot.cc", text: $hostDraft)
@@ -55,8 +183,13 @@ public struct SettingsSheet: View {
                                     .multilineTextAlignment(.trailing)
                                     .font(.system(size: 13, design: .monospaced))
                                     .foregroundStyle(DiveTheme.luminousCyan)
-                                    .onSubmit { applyHost() }
+                                    .onSubmit { applyDrafts() }
                             }
+
+                            Toggle("同步上传截帧到云端网关", isOn: $store.cloudConfig.uploadFramesToCloud)
+                                .font(.system(size: 13, weight: .medium))
+                                .toggleStyle(.switch)
+                                .tint(DiveTheme.aquaGlow)
 
                             HStack {
                                 Text("采集架构")
@@ -84,6 +217,7 @@ public struct SettingsSheet: View {
 
                             Toggle("记住屏幕共享隐私同意", isOn: $store.hasAcceptedScreenPrivacyConsent)
                                 .font(.system(size: 13.5, weight: .medium))
+                                .toggleStyle(.switch)
                                 .tint(DiveTheme.aquaGlow)
                         }
                         .diveCard(cornerRadius: 18, padding: 15)
@@ -128,12 +262,21 @@ public struct SettingsSheet: View {
         }
     }
 
-    private func applyHost() {
-        let trimmed = hostDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
-        store.cloudConfig.mqttHost = trimmed
-        if let url = URL(string: "https://\(trimmed)") {
-            store.cloudConfig.endpoint = url
+    private func applyDrafts() {
+        let trimmedHost = hostDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedHost.isEmpty {
+            store.cloudConfig.mqttHost = trimmedHost
+            if let url = URL(string: "https://\(trimmedHost)") {
+                store.cloudConfig.endpoint = url
+            }
+        }
+        let trimmedBase = baseURLDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedBase.isEmpty {
+            store.aiConfig.baseURL = trimmedBase
+        }
+        let trimmedModel = modelDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedModel.isEmpty {
+            store.aiConfig.model = trimmedModel
         }
     }
 }

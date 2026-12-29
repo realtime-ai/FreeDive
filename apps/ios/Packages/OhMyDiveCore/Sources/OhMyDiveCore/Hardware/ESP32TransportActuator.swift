@@ -199,13 +199,7 @@ public actor ESP32TransportActuator: HardwareActuator {
         try await writeFrame(frame)
         stopped = false
         if let st = latestStatus {
-            latestStatus = ESP32DeviceStatus(
-                product: st.product, hardware: st.hardware,
-                bleConnected: st.bleConnected, bleEncrypted: st.bleEncrypted,
-                hidReady: st.hidReady, gattSubscribed: st.gattSubscribed,
-                emergencyStopped: false, wifiConnected: st.wifiConnected,
-                battery: st.battery, actionsSent: st.actionsSent, freeHeap: st.freeHeap
-            )
+            latestStatus = st.withEmergencyStopped(false)
         }
     }
 
@@ -368,13 +362,7 @@ public actor ESP32TransportActuator: HardwareActuator {
         case let .resumed(source):
             stopped = false
             if let st = latestStatus {
-                latestStatus = ESP32DeviceStatus(
-                    product: st.product, hardware: st.hardware,
-                    bleConnected: st.bleConnected, bleEncrypted: st.bleEncrypted,
-                    hidReady: st.hidReady, gattSubscribed: st.gattSubscribed,
-                    emergencyStopped: false, wifiConnected: st.wifiConnected,
-                    battery: st.battery, actionsSent: st.actionsSent, freeHeap: st.freeHeap
-                )
+                latestStatus = st.withEmergencyStopped(false)
             }
             lifecycleHandler?(.physicalResumed(source: source))
 

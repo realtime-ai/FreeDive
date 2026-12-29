@@ -186,31 +186,77 @@ public struct CalibrationStatus: Equatable, Sendable {
 @Observable
 @MainActor
 public final class DiveSessionStore {
+    public static let apiKeySecretAccount = "ai_api_key"
+    private static let urgentVoiceStopKeywords = ["停止", "急停", "停下", "别动", "取消任务", "stop", "abort"]
+
     public var mode: OperatingMode = .copilot {
-        didSet { syncHardwareStatusForMode() }
+        didSet {
+            syncHardwareStatusForMode()
+            if mode == .demo {
+                resetDemoCanvas()
+            }
+        }
     }
-    public var cloudConfig = CloudConfig()
-    public var safetyLevel: SafetyLevel = .highRiskOnly
-    public var textInputStrategy: TextInputStrategy = .hidUnicode
+    public var cloudConfig = CloudConfig() {
+        didSet { persistPreferencesIfReady() }
+    }
+    public var aiConfig = AIConfig() {
+        didSet { persistPreferencesIfReady() }
+    }
+    public var safetyLevel: SafetyLevel = .highRiskOnly {
+        didSet { persistPreferencesIfReady() }
+    }
+    public var textInputStrategy: TextInputStrategy = .hidUnicode {
+        didSet { persistPreferencesIfReady() }
+    }
+    public var darkThemePreferred: Bool = true {
+        didSet { persistPreferencesIfReady() }
+    }
 
     // 隐私同意状态（App Store Guideline 5.1.2：未同意前禁止拉起系统屏幕共享）
-    public var hasAcceptedScreenPrivacyConsent: Bool = false
+    public var hasAcceptedScreenPrivacyConsent: Bool = false {
+        didSet { persistPreferencesIfReady() }
+    }
     public var showPrivacyConsentSheet: Bool = false
     public var showSettingsSheet: Bool = false
 
-    /// 供 iOS 27+ 主 App 注入 ScreenCaptureKit（SCContentSharingPicker / SCStream）启停回调；
-    /// 未注入时（例如单元测试或 macOS 预览）直接更新本地状态，方便无真机联调。
+    /// 供 iOS 27+ 主 App 注入原生能力回调（ScreenCaptureKit / CoreBluetooth / Speech / ActivityKit）；
+    /// 未注入时（例如单元测试或 macOS 预览）安全降级为本地状态，方便无真机联调。
     public var onRequestNativeScreenShareStart: (() -> Void)?
     public var onRequestNativeScreenShareStop: (() -> Void)?
-    /// 供 iOS 主 App 注入 CoreBluetooth 扫描/回连 ESP32 StopWatch 回调。
     public var onRequestBLEScan: (() -> Void)?
+    public var onRequestVoiceStart: (() -> Void)?
+    public var onRequestVoiceStop: (() -> Void)?
+    public var onLiveActivitySync: ((SharedLiveActivitySnapshot) -> Void)?
 
-    // 实时状态
+    // 实时屏幕与视觉识别状态
     public var screenMetrics = ScreenShareMetrics()
-    public var hardwareStatus = HardwareStatus()
+    public var latestFrameJPEG: Data?
+    public var latestFrameHash: UInt64 = 0
+    public var latestScreenText: [ScreenOCRLine] = []
+
+    // 硬件、校准与演示画布状态
+    public var hardwareStatus = HardwareStatus() {
+        didSet {
+            if hardwareStatus.touchMode != oldValue.touchMode {
+                persistPreferencesIfReady()
+            }
+        }
+    }
+    public var blePhase: BLEConnectionPhase = .idle
+    public var latestESP32Status: ESP32DeviceStatus?
     public var calibration = CalibrationStatus()
+    public var demoCanvas = DemoCanvasState()
+
+    // 语音与执行状态
     public var isVoiceListening: Bool = false
+    public var voiceTranscript: String = ""
+    public var voiceError: String?
     public var isExecuting: Bool = false
+    public var isPlanning: Bool = false
+    public var isTestingAIConnection: Bool = false
+    public var hasAPIKey: Bool = false
+    public var lastPlanSource: PlanSource = .offlineDemo
     public var statusBanner: String?
 
     // 真实 ESP32 伴侣硬件与 LiveHarness 共享状态
@@ -232,12 +278,32 @@ public final class DiveSessionStore {
     private var hasCustomHardwareActuator: Bool = false
     private let mockActuator: MockHardwareActuator
     private let bridge: AppGroupBridge
+    private let preferencesStore: any PreferencesStoring
+    private let secretStore: any SecretStoring
+    private let planner: any MobilePlanning
+    private let textRecognizer: any ScreenTextRecognizing
     private var pausedStepIndex: Int?
     private var activeTurnGeneration: UInt64 = 0
+    private var pendingPlanReply: String?
+    private var isHydrating: Bool = true
+    private var ocrInFlight: Bool = false
+    private var syntheticStepHashCounter: UInt64 = 1
+
+    /// 供正式 iOS App 启动时创建带 UserDefaults + Keychain 持久化的会话实例。
+    public static func makePersistent() -> DiveSessionStore {
+        DiveSessionStore(
+            preferencesStore: UserDefaultsPreferencesStore(),
+            secretStore: KeychainSecretStore()
+        )
+    }
 
     public init(
         actuator: (any HardwareActuator)? = nil,
-        bridge: AppGroupBridge = AppGroupBridge()
+        bridge: AppGroupBridge = AppGroupBridge(),
+        preferencesStore: any PreferencesStoring = InMemoryPreferencesStore(),
+        secretStore: any SecretStoring = InMemorySecretStore(),
+        planner: any MobilePlanning = HybridMobilePlanner(),
+        textRecognizer: any ScreenTextRecognizing = AppleVisionTextRecognizer()
     ) {
         let fallbackMock = MockHardwareActuator(connected: true, simulatedLatencyMs: 22)
         self.mockActuator = fallbackMock
@@ -249,14 +315,97 @@ public final class DiveSessionStore {
             self.actuator = fallbackMock
         }
         self.bridge = bridge
+        self.preferencesStore = preferencesStore
+        self.secretStore = secretStore
+        self.planner = planner
+        self.textRecognizer = textRecognizer
+
+        hydrateFromPersistence()
+        self.isHydrating = false
         syncHardwareStatusForMode()
     }
+
+    // MARK: - Persistence & API Key Management
+
+    private func hydrateFromPersistence() {
+        if let saved = preferencesStore.load() {
+            hasAcceptedScreenPrivacyConsent = saved.hasAcceptedScreenPrivacyConsent
+            cloudConfig = saved.cloudConfig
+            aiConfig = saved.aiConfig
+            safetyLevel = saved.safetyLevel
+            textInputStrategy = saved.textInputStrategy
+            hardwareStatus.touchMode = saved.touchMode
+            darkThemePreferred = saved.darkThemePreferred
+            if !saved.customSkills.isEmpty {
+                skills = saved.customSkills + SkillItem.defaultCatalog
+            }
+        }
+        hasAPIKey = (secretStore.loadSecret(account: Self.apiKeySecretAccount) != nil)
+    }
+
+    private func persistPreferencesIfReady() {
+        guard !isHydrating else { return }
+        let snapshot = PersistedAppPreferences(
+            hasAcceptedScreenPrivacyConsent: hasAcceptedScreenPrivacyConsent,
+            cloudConfig: cloudConfig,
+            aiConfig: aiConfig,
+            safetyLevel: safetyLevel,
+            textInputStrategy: textInputStrategy,
+            touchMode: hardwareStatus.touchMode,
+            darkThemePreferred: darkThemePreferred,
+            customSkills: skills.filter(\.isCustom)
+        )
+        preferencesStore.save(snapshot)
+    }
+
+    public func saveAPIKey(_ rawKey: String) throws {
+        let trimmed = rawKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            try clearAPIKey()
+            return
+        }
+        try secretStore.saveSecret(trimmed, account: Self.apiKeySecretAccount)
+        hasAPIKey = true
+        statusBanner = "API Key 已加密保存至系统钥匙串"
+    }
+
+    public func clearAPIKey() throws {
+        try secretStore.deleteSecret(account: Self.apiKeySecretAccount)
+        hasAPIKey = false
+        statusBanner = "已清除钥匙串中的 API Key，已切回端侧离线模式"
+    }
+
+    public func testAIConnection() async -> String {
+        guard let key = secretStore.loadSecret(account: Self.apiKeySecretAccount), !key.isEmpty else {
+            let msg = PlannerConnectionError.missingAPIKey.localizedDescription
+            statusBanner = msg
+            return msg
+        }
+        isTestingAIConnection = true
+        defer { isTestingAIConnection = false }
+        do {
+            let reply = try await planner.testConnection(config: aiConfig, apiKey: key)
+            statusBanner = reply
+            return reply
+        } catch {
+            let msg = error.localizedDescription
+            statusBanner = msg
+            return msg
+        }
+    }
+
+    public func dismissStatusBanner() {
+        statusBanner = nil
+    }
+
+    // MARK: - Hardware & BLE Lifecycle
 
     public func attachHardwareActuator(_ newActuator: any HardwareActuator, deviceName: String = "OhMyDive Click (ESP32-S3)") {
         self.actuator = newActuator
         self.hasCustomHardwareActuator = true
         self.esp32Actuator = newActuator as? ESP32TransportActuator
         self.mode = .hardware
+        self.blePhase = .connected
         self.hardwareStatus = HardwareStatus(
             isConnected: true,
             deviceName: deviceName,
@@ -291,8 +440,24 @@ public final class DiveSessionStore {
         syncHardwareStatusForMode()
     }
 
+    public func updateBLEPhase(_ phase: BLEConnectionPhase, banner: String? = nil) {
+        blePhase = phase
+        if phase == .poweredOff || phase == .unauthorized || phase == .unsupported {
+            hardwareStatus.isConnected = false
+            hardwareStatus.channel = phase.displayText
+        } else if phase == .scanning || phase == .connecting || phase == .handshaking {
+            if !hardwareStatus.isConnected {
+                hardwareStatus.channel = phase.displayText
+            }
+        }
+        if let banner, !banner.isEmpty {
+            statusBanner = banner
+        }
+    }
+
     public func requestBLEScan() {
         if let onRequestBLEScan {
+            blePhase = .scanning
             statusBanner = "正在扫描/回连蓝牙设备「OhMyDive Click」…"
             onRequestBLEScan()
         } else {
@@ -324,17 +489,21 @@ public final class DiveSessionStore {
     private func handleESP32LifecycleEvent(_ event: ESP32ActuatorLifecycleEvent) async {
         switch event {
         case let .statusUpdated(st):
+            latestESP32Status = st
             hardwareEncrypted = st.bleEncrypted
             hardwareHIDReady = st.hidReady
             hardwareEmergencyStopped = st.emergencyStopped
             hardwareStatus.isConnected = st.bleConnected && st.hidReady
             hardwareStatus.batteryPercent = st.battery
             hardwareStatus.channel = st.isReadyForHIDInput ? "BLE HID 0x0D + GATT" : (st.bleConnected ? "已连蓝牙 · 待配对 HID" : "未连接")
+            blePhase = st.isReadyForHIDInput ? .connected : (st.bleConnected ? .handshaking : .disconnected)
             if st.isReadyForHIDInput && mode == .copilot {
                 mode = .hardware
             }
             if st.emergencyStopped {
                 statusBanner = "StopWatch 当前处于物理急停锁定状态，请按蓝色 B 键或点击解除急停"
+            } else if st.needsAssistiveTouchHint {
+                statusBanner = "StopWatch 已连上，请在 iPhone「设置 → 辅助功能 → 触控 → 辅助触控」开启开关以启用 0x0D 绝对触控。"
             }
 
         case let .physicalEmergencyStop(source):
@@ -354,6 +523,8 @@ public final class DiveSessionStore {
             }
 
         case let .disconnected(cancelledCount):
+            latestESP32Status = nil
+            blePhase = .disconnected
             hardwareEncrypted = false
             hardwareHIDReady = false
             hardwareStatus.isConnected = false
@@ -373,6 +544,8 @@ public final class DiveSessionStore {
             statusBanner = reason
         }
     }
+
+    // MARK: - Screen Share & Vision OCR
 
     /// 请求开启屏幕共享：首次必须先走隐私同意页（Guideline 5.1.2）
     @discardableResult
@@ -420,15 +593,48 @@ public final class DiveSessionStore {
         statusBanner = "已开启 ScreenCaptureKit 进程内看屏"
     }
 
-    public func recordCapturedFrame(sent: Bool, width: Int, height: Int) {
+    public func recordCapturedFrame(
+        sent: Bool,
+        width: Int,
+        height: Int,
+        jpegData: Data? = nil,
+        frameHash: UInt64? = nil
+    ) {
         screenMetrics.isBroadcasting = true
         screenMetrics.width = width
         screenMetrics.height = height
         if sent {
             screenMetrics.framesSent += 1
             screenMetrics.lastFrameAt = Date()
+            if let jpegData, !jpegData.isEmpty {
+                latestFrameJPEG = jpegData
+                triggerOnDeviceOCR(for: jpegData)
+            }
+            if let frameHash {
+                latestFrameHash = frameHash
+            }
         } else {
             screenMetrics.framesSkippedStatic += 1
+        }
+    }
+
+    public func updateScreenOCR(_ lines: [ScreenOCRLine]) {
+        latestScreenText = ScreenOCRFormatter.inReadingOrder(lines)
+    }
+
+    private func triggerOnDeviceOCR(for jpegData: Data) {
+        guard !ocrInFlight else { return }
+        ocrInFlight = true
+        let recognizer = textRecognizer
+        Task { [weak self] in
+            let recognized = await recognizer.recognizeText(inJPEG: jpegData)
+            await MainActor.run {
+                guard let self else { return }
+                self.ocrInFlight = false
+                if !recognized.isEmpty {
+                    self.updateScreenOCR(recognized)
+                }
+            }
         }
     }
 
@@ -437,6 +643,63 @@ public final class DiveSessionStore {
         screenMetrics.memoryMB = 0
         statusBanner = "已停止屏幕共享"
     }
+
+    // MARK: - Voice Input & Urgent Voice Stop
+
+    public func toggleVoiceInput() {
+        if isVoiceListening {
+            stopVoiceInput(commitTranscript: true)
+        } else {
+            voiceError = nil
+            voiceTranscript = ""
+            if let onRequestVoiceStart {
+                isVoiceListening = true
+                onRequestVoiceStart()
+            } else {
+                isVoiceListening = true
+                statusBanner = "当前为预览环境，真机将调用 Apple 语音识别实时听写"
+            }
+        }
+    }
+
+    public func stopVoiceInput(commitTranscript: Bool = false) {
+        let spoken = voiceTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
+        isVoiceListening = false
+        onRequestVoiceStop?()
+        if commitTranscript, !spoken.isEmpty {
+            voiceTranscript = ""
+            Task { await submitUserPrompt(spoken) }
+        }
+    }
+
+    public func handleVoicePartialTranscript(_ text: String) async {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        voiceTranscript = trimmed
+        guard !trimmed.isEmpty, isExecuting else { return }
+        let lower = trimmed.lowercased()
+        if Self.urgentVoiceStopKeywords.contains(where: { lower.contains($0) }) {
+            voiceTranscript = ""
+            isVoiceListening = false
+            onRequestVoiceStop?()
+            await emergencyStopAll(reason: "听到你的语音急停指令「\(trimmed)」，任务已立刻中止。")
+        }
+    }
+
+    public func commitVoiceTranscript(_ text: String) async {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        voiceTranscript = ""
+        isVoiceListening = false
+        guard !trimmed.isEmpty else { return }
+        await submitUserPrompt(trimmed)
+    }
+
+    public func reportVoiceError(_ message: String) {
+        isVoiceListening = false
+        voiceError = message
+        statusBanner = message
+    }
+
+    // MARK: - Skills & Calibration
 
     public func addCustomSkill(title: String, prompt: String, requiresHardware: Bool) {
         let trimmedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -453,6 +716,16 @@ public final class DiveSessionStore {
             ),
             at: 0
         )
+        persistPreferencesIfReady()
+    }
+
+    public func deleteCustomSkill(id: UUID) {
+        skills.removeAll { $0.id == id && $0.isCustom }
+        persistPreferencesIfReady()
+    }
+
+    public func resetDemoCanvas() {
+        demoCanvas = DemoCanvasState()
     }
 
     public func runCalibrationTap() async {
@@ -478,6 +751,8 @@ public final class DiveSessionStore {
         }
     }
 
+    // MARK: - Prompt Planning, Execution & Safety Guard
+
     public func submitUserPrompt(_ rawText: String) async {
         let prompt = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !prompt.isEmpty else { return }
@@ -493,11 +768,39 @@ public final class DiveSessionStore {
         activeTurnGeneration = launch.generation
 
         messages.append(ChatEntry(role: .user, text: prompt))
-        let plan = buildPlan(for: prompt)
-        activePlan = plan
         pendingApproval = nil
         pausedStepIndex = nil
+        isPlanning = true
         isExecuting = true
+
+        let recentHistory = messages.suffix(6).map { "\($0.role.rawValue): \($0.text)" }
+        let planInput = MobilePlanInput(
+            goal: prompt,
+            mode: mode,
+            screenLines: latestScreenText,
+            screenJPEG: latestFrameJPEG,
+            recentMessages: recentHistory,
+            textInputStrategy: textInputStrategy,
+            aiConfig: aiConfig,
+            apiKey: secretStore.loadSecret(account: Self.apiKeySecretAccount),
+            cloudHost: cloudConfig.mqttHost
+        )
+        let output = await planner.plan(planInput)
+        isPlanning = false
+        guard launch.generation == activeTurnGeneration else { return }
+
+        lastPlanSource = output.source
+        if let notice = output.fallbackNotice {
+            statusBanner = notice
+        }
+        pendingPlanReply = output.reply.isEmpty ? nil : output.reply
+        let plan = TaskPlan(title: output.planTitle, mode: mode, steps: output.steps)
+        activePlan = plan
+        if mode == .demo {
+            demoCanvas.currentScreenTitle = plan.title
+            demoCanvas.highlightPaymentButton = false
+            demoCanvas.lastActionBadge = "开始演示：\(plan.title)"
+        }
         syncLiveActivity()
 
         await executePlan(from: 0, generation: launch.generation)
@@ -514,6 +817,10 @@ public final class DiveSessionStore {
         case .allowOnce:
             plan.steps[idx].state = .running
             activePlan = plan
+            if mode == .demo {
+                demoCanvas.lastActionBadge = "已放行：\(approval.actionSummary)"
+                demoCanvas.actionLog.append("✓ 用户放行「\(approval.actionSummary)」")
+            }
             syncLiveActivity()
             let ok = await performStep(at: idx, bypassSafety: true, generation: gen)
             if ok {
@@ -526,6 +833,12 @@ public final class DiveSessionStore {
             activePlan = plan
             isExecuting = false
             pausedStepIndex = nil
+            pendingPlanReply = nil
+            if mode == .demo {
+                demoCanvas.highlightPaymentButton = false
+                demoCanvas.lastActionBadge = "已交由你亲自接手"
+                demoCanvas.actionLog.append("✋ 用户亲自接手「\(approval.actionSummary)」")
+            }
             _ = harness.finishTurn(
                 generation: gen,
                 status: .completed,
@@ -549,7 +862,14 @@ public final class DiveSessionStore {
         }
         pendingApproval = nil
         pausedStepIndex = nil
+        pendingPlanReply = nil
+        isPlanning = false
         isExecuting = false
+        if mode == .demo {
+            demoCanvas.highlightPaymentButton = false
+            demoCanvas.lastActionBadge = "已急停"
+            demoCanvas.actionLog.append("⛔ \(reason)")
+        }
         if var plan = activePlan {
             for i in plan.steps.indices where plan.steps[i].state == .running || plan.steps[i].state == .waitingApproval || plan.steps[i].state == .pending {
                 plan.steps[i].state = .cancelled
@@ -603,7 +923,16 @@ public final class DiveSessionStore {
                 outcome: modeHint,
                 executedActions: finished.steps.filter { $0.state == .done }.map(\.title)
             )
-            messages.append(ChatEntry(role: .assistant, text: "「\(finished.title)」\(modeHint)。需要接着处理下一步吗？"))
+            let replyText: String
+            if let plannedReply = pendingPlanReply, !plannedReply.isEmpty, lastPlanSource != .offlineDemo {
+                replyText = plannedReply
+            } else if let plannedReply = pendingPlanReply, !plannedReply.isEmpty, !lastStepCapabilities.allowsInput {
+                replyText = plannedReply
+            } else {
+                replyText = "「\(finished.title)」\(modeHint)。需要接着处理下一步吗？"
+            }
+            pendingPlanReply = nil
+            messages.append(ChatEntry(role: .assistant, text: replyText))
         }
         isExecuting = false
         pausedStepIndex = nil
@@ -631,6 +960,16 @@ public final class DiveSessionStore {
             pendingApproval = approval
             pausedStepIndex = index
             statusBanner = "高危操作已暂停：\(approval.category.title)"
+            if mode == .demo {
+                if case let .tap(x, y, _) = action {
+                    demoCanvas.lastTapPoint = ScreenNormPoint(x: x, y: y)
+                    demoCanvas.rippleSequence += 1
+                }
+                demoCanvas.currentScreenTitle = "\(step.targetApp) · 高危拦截中"
+                demoCanvas.highlightPaymentButton = (approval.category == .payment)
+                demoCanvas.lastActionBadge = "待确认：\(approval.actionSummary)"
+                demoCanvas.actionLog.append("🛡 拦截「\(approval.actionSummary)」等待确认")
+            }
             syncLiveActivity()
             // 同步将高危审批卡片推送至 StopWatch 表盘（可按黄色 A 键物理放行或 B 键急停）
             if mode == .hardware, let esp32 = esp32Actuator {
@@ -661,6 +1000,42 @@ public final class DiveSessionStore {
                 guard generation == activeTurnGeneration else { return false }
                 plan.steps[index].latencyMs = receipt.latencyMs
                 plan.steps[index].detail = "\(step.detail) · \(receipt.channel) \(receipt.latencyMs)ms"
+                if mode == .demo {
+                    recordDemoCanvasAction(action, step: step, latencyMs: receipt.latencyMs)
+                }
+
+                // 写入共享 LiveHarness 进度板与无控件树看门狗
+                if let harnessAction = Self.toAgentAction(action) {
+                    let frameHash: UInt64
+                    if latestFrameHash != 0 {
+                        frameHash = latestFrameHash
+                    } else {
+                        syntheticStepHashCounter &+= 1
+                        frameHash = syntheticStepHashCounter
+                    }
+                    let verdict = harness.recordExecutedStep(
+                        generation: generation,
+                        action: harnessAction,
+                        screenHash: frameHash,
+                        appName: step.targetApp,
+                        succeeded: receipt.accepted
+                    )
+                    switch verdict {
+                    case .healthy:
+                        break
+                    case let .switchStrategy(_, reason, _):
+                        statusBanner = "看门狗提醒：\(reason)"
+                    case let .suspendForHuman(reason, _):
+                        plan.steps[index].state = .done
+                        plan.isFinished = true
+                        activePlan = plan
+                        isExecuting = false
+                        statusBanner = "已自动暂停等待你接手：\(reason)"
+                        messages.append(ChatEntry(role: .system, text: "界面似乎没有按预期推进（\(reason)），已为你停下，请确认后继续。"))
+                        syncLiveActivity()
+                        return false
+                    }
+                }
             } catch {
                 await emergencyStopAll(reason: "执行中断：\(error.localizedDescription)")
                 return false
@@ -677,84 +1052,63 @@ public final class DiveSessionStore {
         return true
     }
 
-    private func buildPlan(for prompt: String) -> TaskPlan {
-        let lower = prompt.lowercased()
-        if lower.contains("买") || lower.contains("点一杯") || lower.contains("下单") || lower.contains("支付") || lower.contains("美式") {
-            return TaskPlan(
-                title: "外卖点单（付款前自动停）",
-                mode: mode,
-                steps: [
-                    PlanStep(
-                        title: "唤起 Spotlight 打开外卖 App",
-                        detail: "发送 Cmd+Space 搜索并打开目标点单 App",
-                        action: .hotkey(keys: ["cmd", "space"]),
-                        targetApp: "美团外卖"
-                    ),
-                    PlanStep(
-                        title: "选择商品并加入购物车",
-                        detail: "视觉定位「少冰美式」并点击加入购物车",
-                        action: .tap(xNorm: 0.78, yNorm: 0.64, label: "选规格/加购"),
-                        targetApp: "美团外卖",
-                        targetLabel: "选规格/加购"
-                    ),
-                    PlanStep(
-                        title: "停在付款按钮前等待确认",
-                        detail: "准备点击「确认支付 ¥38.00」",
-                        action: .tap(xNorm: 0.80, yNorm: 0.92, label: "确认支付 ¥38.00"),
-                        targetApp: "美团外卖",
-                        targetLabel: "确认支付 ¥38.00"
-                    )
-                ]
-            )
+    private func recordDemoCanvasAction(_ action: HardwareAction, step: PlanStep, latencyMs: Int) {
+        demoCanvas.currentScreenTitle = "\(step.targetApp)（Demo 虚拟屏）"
+        demoCanvas.highlightPaymentButton = false
+        switch action {
+        case let .tap(x, y, label):
+            demoCanvas.lastTapPoint = ScreenNormPoint(x: x, y: y)
+            demoCanvas.rippleSequence += 1
+            demoCanvas.lastActionBadge = "点击「\(label ?? step.title)」(\(latencyMs)ms)"
+        case let .longPress(x, y, durationMs, label):
+            demoCanvas.lastTapPoint = ScreenNormPoint(x: x, y: y)
+            demoCanvas.rippleSequence += 1
+            demoCanvas.lastActionBadge = "长按「\(label ?? step.title)」\(durationMs)ms"
+        case let .swipe(_, _, tx, ty, _):
+            demoCanvas.lastTapPoint = ScreenNormPoint(x: tx, y: ty)
+            demoCanvas.rippleSequence += 1
+            demoCanvas.lastActionBadge = "滑动屏幕 (\(latencyMs)ms)"
+        case let .typeText(text, _):
+            demoCanvas.typedBuffer = text
+            demoCanvas.lastActionBadge = "输入 \(text.count) 字 (\(latencyMs)ms)"
+        case let .hotkey(keys):
+            demoCanvas.lastActionBadge = "快捷键 \(keys.joined(separator: "+")) (\(latencyMs)ms)"
+        case .home:
+            demoCanvas.currentScreenTitle = "iPhone 主屏幕（Demo 虚拟屏）"
+            demoCanvas.lastActionBadge = "返回主屏幕"
+        case .emergencyStop:
+            demoCanvas.lastActionBadge = "急停"
         }
-
-        if lower.contains("备忘录") || lower.contains("清单") || lower.contains("note") {
-            return TaskPlan(
-                title: "新建备忘录并写入内容",
-                mode: mode,
-                steps: [
-                    PlanStep(
-                        title: "打开系统备忘录",
-                        detail: "通过 Cmd+Space 搜索“备忘录”并回车打开",
-                        action: .hotkey(keys: ["cmd", "space"]),
-                        targetApp: "备忘录"
-                    ),
-                    PlanStep(
-                        title: "点击右下角新建按钮",
-                        detail: "定位右下角新建图标 (0.89, 0.91)",
-                        action: .tap(xNorm: 0.89, yNorm: 0.91, label: "新建备忘录"),
-                        targetApp: "备忘录",
-                        targetLabel: "新建备忘录"
-                    ),
-                    PlanStep(
-                        title: "输入中文清单内容",
-                        detail: "写入「购物清单：牛奶、鸡蛋、咖啡」",
-                        action: .typeText(text: "购物清单\n牛奶\n鸡蛋\n咖啡", strategy: textInputStrategy),
-                        targetApp: "备忘录",
-                        targetLabel: "正文输入框"
-                    )
-                ]
-            )
+        demoCanvas.actionLog.append("• \(demoCanvas.lastActionBadge)")
+        if demoCanvas.actionLog.count > 8 {
+            demoCanvas.actionLog.removeFirst(demoCanvas.actionLog.count - 8)
         }
+    }
 
-        return TaskPlan(
-            title: "当前屏幕分析与辅助处理",
-            mode: mode,
-            steps: [
-                PlanStep(
-                    title: "采集当前清晰屏幕帧",
-                    detail: "通过 ReplayKit 帧差引擎获取当前画面",
-                    action: nil,
-                    targetApp: "当前屏幕"
-                ),
-                PlanStep(
-                    title: "云端视觉识别与要点提取",
-                    detail: "发送至 \(cloudConfig.mqttHost) 提炼关键信息与下一步建议",
-                    action: nil,
-                    targetApp: "当前屏幕"
-                )
-            ]
-        )
+    private static func toAgentAction(_ action: HardwareAction) -> AgentAction? {
+        switch action {
+        case let .tap(x, y, label):
+            return .click(elementId: nil, x: Int((x * 1000).rounded()), y: Int((y * 1000).rounded()), label: label ?? "")
+        case let .longPress(x, y, _, label):
+            return .click(elementId: nil, x: Int((x * 1000).rounded()), y: Int((y * 1000).rounded()), label: label ?? "长按")
+        case let .swipe(fx, fy, tx, ty, _):
+            return .drag(
+                fromX: Int((fx * 1000).rounded()),
+                fromY: Int((fy * 1000).rounded()),
+                toX: Int((tx * 1000).rounded()),
+                toY: Int((ty * 1000).rounded()),
+                label: "滑动"
+            )
+        case let .typeText(text, _):
+            return .type(text: text, elementId: nil, x: nil, y: nil, submit: false)
+        case let .hotkey(keys):
+            guard let last = keys.last else { return nil }
+            return .hotkey(key: last, modifiers: Array(keys.dropLast()))
+        case .home:
+            return .hotkey(key: "home", modifiers: [])
+        case .emergencyStop:
+            return nil
+        }
     }
 
     private func syncHardwareStatusForMode() {
@@ -767,7 +1121,7 @@ public final class DiveSessionStore {
             hardwareStatus.deviceName = "OhMyDive Click (ESP32-S3)"
             if esp32Actuator != nil {
                 hardwareStatus.isConnected = hardwareHIDReady && !hardwareEmergencyStopped
-                hardwareStatus.channel = hardwareStatus.isConnected ? "BLE HID 0x0D + GATT" : "等待蓝牙连接与 HID 握手"
+                hardwareStatus.channel = hardwareStatus.isConnected ? "BLE HID 0x0D + GATT" : blePhase.displayText
             } else if hasCustomHardwareActuator {
                 hardwareStatus.isConnected = true
                 hardwareStatus.channel = actuator.channelName
@@ -799,5 +1153,6 @@ public final class DiveSessionStore {
             pendingApproval: pendingApproval
         )
         try? bridge.saveLiveActivity(snapshot)
+        onLiveActivitySync?(snapshot)
     }
 }

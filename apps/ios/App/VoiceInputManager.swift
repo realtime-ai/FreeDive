@@ -1,0 +1,131 @@
+import Foundation
+import OhMyDiveCore
+
+#if os(iOS)
+@preconcurrency import AVFoundation
+@preconcurrency import Speech
+
+/// iOS 原生语音输入管理器（AVAudioEngine + Apple SFSpeechRecognizer）：
+/// - 自动请求麦克风与语音识别权限并给出清晰中文提示；
+/// - 实时吐出流式文字到会话页，任务执行中喊出「停止 / 急停 / 别动」立刻中断；
+/// - 停止录音时自动提交口述指令。
+@MainActor
+final class VoiceInputManager {
+    private let store: DiveSessionStore
+    private let audioEngine = AVAudioEngine()
+    private let recognizer: SFSpeechRecognizer?
+    private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
+    private var recognitionTask: SFSpeechRecognitionTask?
+    private var isRunning: Bool = false
+
+    init(store: DiveSessionStore) {
+        self.store = store
+        self.recognizer = SFSpeechRecognizer(locale: Locale(identifier: "zh-CN")) ?? SFSpeechRecognizer()
+    }
+
+    func startListening() {
+        guard !isRunning else { return }
+        Task { @MainActor in
+            let micGranted = await requestMicrophonePermission()
+            guard micGranted else {
+                store.reportVoiceError("未获得麦克风权限，请在系统设置中为 OhMyDive 开启麦克风。")
+                return
+            }
+            let speechStatus = await requestSpeechPermission()
+            guard speechStatus == .authorized else {
+                store.reportVoiceError("未获得语音识别权限，请在系统设置中开启语音识别。")
+                return
+            }
+            beginAudioSessionAndRecognition()
+        }
+    }
+
+    func stopListening() {
+        guard isRunning else { return }
+        isRunning = false
+        audioEngine.stop()
+        audioEngine.inputNode.removeTap(onBus: 0)
+        recognitionRequest?.endAudio()
+        recognitionTask?.cancel()
+        recognitionRequest = nil
+        recognitionTask = nil
+        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+    }
+
+    private func beginAudioSessionAndRecognition() {
+        guard let recognizer, recognizer.isAvailable else {
+            store.reportVoiceError("当前系统语音识别暂不可用，请稍后重试或改用文字输入。")
+            return
+        }
+
+        let audioSession = AVAudioSession.sharedInstance()
+        do {
+            try audioSession.setCategory(.playAndRecord, mode: .measurement, options: [.duckOthers, .defaultToSpeaker, .allowBluetoothHFP])
+            try audioSession.setActive(true, options: .notifyOthersOnDeactivation)
+        } catch {
+            store.reportVoiceError("无法启动录音会话：\(error.localizedDescription)")
+            return
+        }
+
+        let request = SFSpeechAudioBufferRecognitionRequest()
+        request.shouldReportPartialResults = true
+        if recognizer.supportsOnDeviceRecognition {
+            request.requiresOnDeviceRecognition = false
+        }
+        self.recognitionRequest = request
+
+        let inputNode = audioEngine.inputNode
+        let format = inputNode.outputFormat(forBus: 0)
+        inputNode.removeTap(onBus: 0)
+        inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in
+            request.append(buffer)
+        }
+        do {
+            audioEngine.prepare()
+            try audioEngine.start()
+            isRunning = true
+            store.isVoiceListening = true
+            store.statusBanner = "正在聆听，说完点击结束即可发送…"
+        } catch {
+            inputNode.removeTap(onBus: 0)
+            store.reportVoiceError("麦克风启动失败：\(error.localizedDescription)")
+            return
+        }
+
+        recognitionTask = recognizer.recognitionTask(with: request) { [weak self] result, error in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if let result {
+                    let transcript = result.bestTranscription.formattedString
+                    if result.isFinal {
+                        self.stopListening()
+                        await self.store.commitVoiceTranscript(transcript)
+                    } else {
+                        await self.store.handleVoicePartialTranscript(transcript)
+                    }
+                }
+                if let error, self.isRunning {
+                    self.stopListening()
+                    self.store.reportVoiceError("语音识别中断：\(error.localizedDescription)")
+                }
+            }
+        }
+    }
+
+    private func requestMicrophonePermission() async -> Bool {
+        await withCheckedContinuation { continuation in
+            AVAudioApplication.requestRecordPermission { granted in
+                continuation.resume(returning: granted)
+            }
+        }
+    }
+
+    private func requestSpeechPermission() async -> SFSpeechRecognizerAuthorizationStatus {
+        await withCheckedContinuation { continuation in
+            SFSpeechRecognizer.requestAuthorization { status in
+                continuation.resume(returning: status)
+            }
+        }
+    }
+}
+#endif

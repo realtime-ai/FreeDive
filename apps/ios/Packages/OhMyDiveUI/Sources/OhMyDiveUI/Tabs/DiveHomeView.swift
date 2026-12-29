@@ -1,5 +1,10 @@
 import OhMyDiveCore
 import SwiftUI
+#if canImport(UIKit)
+import UIKit
+#elseif canImport(AppKit)
+import AppKit
+#endif
 
 public struct DiveHomeView<ScreenShareAccessory: View>: View {
     @Bindable private var store: DiveSessionStore
@@ -162,7 +167,19 @@ public struct DiveHomeView<ScreenShareAccessory: View>: View {
                                 .frame(width: 66, height: 66)
                                 .scaleEffect(pulseSonar ? 1.15 : 0.92)
                         }
-                        OhMyDiveBrandIcon(size: 52, cornerRadius: 15)
+                        if let frameImage = Self.decodePreviewImage(store.latestFrameJPEG) {
+                            frameImage
+                                .resizable()
+                                .scaledToFill()
+                                .frame(width: 52, height: 52)
+                                .clipShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 15, style: .continuous)
+                                        .strokeBorder(DiveTheme.aquaGlow.opacity(0.8), lineWidth: 1.5)
+                                )
+                        } else {
+                            OhMyDiveBrandIcon(size: 52, cornerRadius: 15)
+                        }
                     }
 
                     VStack(alignment: .leading, spacing: 4) {
@@ -178,9 +195,16 @@ public struct DiveHomeView<ScreenShareAccessory: View>: View {
                                     .background(DiveTheme.aquaGlow, in: Capsule())
                                     .foregroundStyle(DiveTheme.abyssNight)
                             }
+                            Text(store.hasAPIKey && store.aiConfig.enabled ? store.aiConfig.model : "端侧模式")
+                                .font(.system(size: 9.5, weight: .bold))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(.white.opacity(0.18), in: Capsule())
+                                .foregroundStyle(.white.opacity(0.92))
+                                .lineLimit(1)
                         }
                         Text(store.screenMetrics.isBroadcasting
-                             ? "帧差过滤运行中 · 已发 \(store.screenMetrics.framesSent) 帧 / 跳过静止 \(store.screenMetrics.framesSkippedStatic) 帧"
+                             ? "已发 \(store.screenMetrics.framesSent) 帧 / 跳过静止 \(store.screenMetrics.framesSkippedStatic) 帧 · OCR \(store.latestScreenText.count) 行"
                              : store.mode.subtitle)
                             .font(.system(size: 12, weight: .medium))
                             .foregroundStyle(.white.opacity(0.86))
@@ -302,8 +326,41 @@ public struct DiveHomeView<ScreenShareAccessory: View>: View {
 
     private var conversationTimelineSection: some View {
         VStack(alignment: .leading, spacing: 12) {
+            if store.isPlanning {
+                HStack(spacing: 8) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text("正在结合屏幕内容规划步骤…")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(DiveTheme.luminousCyan)
+                }
+                .diveCard(cornerRadius: 16, padding: 12)
+            }
+
             if let plan = store.activePlan {
                 TaskPlanCard(plan: plan)
+            }
+
+            if store.mode == .demo, store.demoCanvas.rippleSequence > 0 || store.demoCanvas.highlightPaymentButton {
+                HStack(spacing: 10) {
+                    Image(systemName: "sparkles.tv.fill")
+                        .foregroundStyle(DiveTheme.amberWarn)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(store.demoCanvas.currentScreenTitle)
+                            .font(.system(size: 11.5, weight: .bold))
+                        Text(store.demoCanvas.lastActionBadge)
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button("查看虚拟屏") {
+                        onOpenHardwareTab()
+                    }
+                    .font(.system(size: 11, weight: .bold))
+                    .foregroundStyle(DiveTheme.luminousCyan)
+                    .buttonStyle(.plain)
+                }
+                .diveCard(cornerRadius: 16, padding: 12)
             }
 
             ForEach(store.messages) { msg in
@@ -332,13 +389,23 @@ public struct DiveHomeView<ScreenShareAccessory: View>: View {
             if store.isVoiceListening {
                 HStack(spacing: 10) {
                     VoiceWaveformStrip()
-                    Text("正在聆听你的语音指令…")
+                    Text(store.voiceTranscript.isEmpty ? "正在聆听你的语音指令…" : store.voiceTranscript)
                         .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(DiveTheme.luminousCyan)
+                        .lineLimit(2)
                     Spacer()
-                    Button("结束") {
+                    Button("发送") {
                         withAnimation(.spring(response: 0.25, dampingFraction: 0.8)) {
-                            store.isVoiceListening = false
+                            store.stopVoiceInput(commitTranscript: true)
+                        }
+                    }
+                    .font(.system(size: 11.5, weight: .bold))
+                    .foregroundStyle(DiveTheme.aquaGlow)
+                    .buttonStyle(.plain)
+
+                    Button("取消") {
+                        withAnimation(.spring(response: 0.25, dampingFraction: 0.8)) {
+                            store.stopVoiceInput(commitTranscript: false)
                         }
                     }
                     .font(.system(size: 11.5, weight: .bold))
@@ -373,7 +440,7 @@ public struct DiveHomeView<ScreenShareAccessory: View>: View {
 
                 Button {
                     withAnimation(.spring(response: 0.28, dampingFraction: 0.78)) {
-                        store.isVoiceListening.toggle()
+                        store.toggleVoiceInput()
                     }
                 } label: {
                     Image(systemName: store.isVoiceListening ? "waveform" : "mic.fill")
@@ -438,6 +505,19 @@ public struct DiveHomeView<ScreenShareAccessory: View>: View {
         let text = draftPrompt
         draftPrompt = ""
         Task { await store.submitUserPrompt(text) }
+    }
+
+    private static func decodePreviewImage(_ data: Data?) -> Image? {
+        guard let data, !data.isEmpty else { return nil }
+        #if canImport(UIKit)
+        guard let ui = UIImage(data: data) else { return nil }
+        return Image(uiImage: ui)
+        #elseif canImport(AppKit)
+        guard let ns = NSImage(data: data) else { return nil }
+        return Image(nsImage: ns)
+        #else
+        return nil
+        #endif
     }
 }
 

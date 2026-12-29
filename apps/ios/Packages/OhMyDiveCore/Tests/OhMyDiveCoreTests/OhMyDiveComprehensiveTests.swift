@@ -1,0 +1,499 @@
+import CoreGraphics
+import CoreText
+import Foundation
+import ImageIO
+import LiveHarness
+import Testing
+import UniformTypeIdentifiers
+@testable import OhMyDiveCore
+
+private actor MockHTTPTransport: HTTPTransport {
+    var nextStatusCode: Int = 200
+    var nextBody: Data = Data()
+    var nextError: (any Error)?
+    var capturedRequests: [URLRequest] = []
+
+    func configure(statusCode: Int = 200, jsonString: String) {
+        self.nextStatusCode = statusCode
+        self.nextBody = Data(jsonString.utf8)
+        self.nextError = nil
+    }
+
+    func configureError(_ error: any Error) {
+        self.nextError = error
+    }
+
+    func data(for request: URLRequest) async throws -> (Data, URLResponse) {
+        capturedRequests.append(request)
+        if let err = nextError {
+            throw err
+        }
+        let url = request.url ?? URL(string: "https://example.com")!
+        let resp = HTTPURLResponse(url: url, statusCode: nextStatusCode, httpVersion: nil, headerFields: nil)!
+        return (nextBody, resp)
+    }
+}
+
+private struct StubTextRecognizer: ScreenTextRecognizing {
+    let lines: [ScreenOCRLine]
+    func recognizeText(inJPEG jpegData: Data) async -> [ScreenOCRLine] {
+        lines
+    }
+}
+
+/// 使用 CoreText 生成包含清晰可读文字的真实白底黑字 JPEG，端到端实测 Apple Vision OCR。
+private func makeTestTextJPEG(text: String) -> Data? {
+    #if canImport(CoreGraphics) && canImport(CoreText) && canImport(ImageIO)
+    let width = 640
+    let height = 220
+    let colorSpace = CGColorSpaceCreateDeviceRGB()
+    guard let ctx = CGContext(
+        data: nil,
+        width: width,
+        height: height,
+        bitsPerComponent: 8,
+        bytesPerRow: 0,
+        space: colorSpace,
+        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+    ) else { return nil }
+
+    ctx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+    ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+
+    let font = CTFontCreateWithName("Helvetica-Bold" as CFString, 48, nil)
+    let attrs: [NSAttributedString.Key: Any] = [
+        NSAttributedString.Key(rawValue: kCTFontAttributeName as String): font,
+        NSAttributedString.Key(rawValue: kCTForegroundColorAttributeName as String): CGColor(red: 0, green: 0, blue: 0, alpha: 1)
+    ]
+    let attrStr = NSAttributedString(string: text, attributes: attrs)
+    let line = CTLineCreateWithAttributedString(attrStr)
+    ctx.textPosition = CGPoint(x: 40, y: 90)
+    CTLineDraw(line, ctx)
+
+    guard let image = ctx.makeImage() else { return nil }
+    let out = NSMutableData()
+    guard let dest = CGImageDestinationCreateWithData(out, UTType.jpeg.identifier as CFString, 1, nil) else { return nil }
+    CGImageDestinationAddImage(dest, image, [kCGImageDestinationLossyCompressionQuality: 0.92] as CFDictionary)
+    guard CGImageDestinationFinalize(dest) else { return nil }
+    return out as Data
+    #else
+    return nil
+    #endif
+}
+
+@Suite("OhMyDive iOS Full Feature Verification")
+struct OhMyDiveComprehensiveTests {
+
+    // MARK: - Item 2: ScreenCaptureKit YUV/BGRA FrameDiff + Hash + OCR Hook
+
+    @Test("Item 2: YUV 亮度平面抽样、状态栏免疫哈希与帧回传 OCR 管线")
+    @MainActor
+    func yuvFrameDiffHashAndOCRPipeline() async throws {
+        var diff = FrameDiffEngine(gridWidth: 8, gridHeight: 8, pixelDeltaThreshold: 12, changedRatioThreshold: 0.05)
+
+        // 构造 16x16 单通道 Y 平面（带每行 4 字节 stride padding）
+        let w = 16, h = 16, stride = 20
+        var yPlane = [UInt8](repeating: 80, count: stride * h)
+        let grid1 = diff.sampleLumaGrid(fromYPlane: yPlane, width: w, height: h, bytesPerRow: stride)
+        #expect(grid1.count == 64)
+        #expect(diff.evaluate(lumaGrid: grid1).changed == true)
+        let hash1 = diff.computeFrameHash(lumaGrid: grid1, skipTopRows: 2)
+
+        // 仅改动顶部状态栏（前 2 行）不应改变 skipTopRows=2 的感知哈希
+        var gridTopClock = grid1
+        for i in 0..<16 { gridTopClock[i] = 240 }
+        let hashTopClock = diff.computeFrameHash(lumaGrid: gridTopClock, skipTopRows: 2)
+        #expect(hash1 == hashTopClock)
+
+        // 改动主体区域应产生不同帧差与哈希
+        for row in 6..<14 {
+            for col in 0..<w { yPlane[row * stride + col] = 220 }
+        }
+        let grid2 = diff.sampleLumaGrid(fromYPlane: yPlane, width: w, height: h, bytesPerRow: stride)
+        #expect(diff.evaluate(lumaGrid: grid2).changed == true)
+        let hash2 = diff.computeFrameHash(lumaGrid: grid2, skipTopRows: 2)
+        #expect(hash2 != hash1)
+
+        // 验证 recordCapturedFrame 保存 JPEG、更新 frameHash 并自动异步触发 OCR
+        let stubLines = [
+            ScreenOCRLine(text: "确认支付 ¥38.00", box: ScreenNormRect(x: 0.6, y: 0.85, width: 0.35, height: 0.06)),
+            ScreenOCRLine(text: "美团外卖", box: ScreenNormRect(x: 0.1, y: 0.08, width: 0.3, height: 0.05))
+        ]
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ohmydive-ocr-\(UUID().uuidString)")
+        let store = DiveSessionStore(
+            bridge: AppGroupBridge(directory: dir),
+            textRecognizer: StubTextRecognizer(lines: stubLines)
+        )
+        let sampleJPEG = try #require(makeTestTextJPEG(text: "OHMYDIVE"))
+        store.recordCapturedFrame(sent: true, width: 540, height: 1170, jpegData: sampleJPEG, frameHash: hash2)
+        try await Task.sleep(for: .milliseconds(60))
+
+        #expect(store.latestFrameJPEG == sampleJPEG)
+        #expect(store.latestFrameHash == hash2)
+        // 验证自动按阅读顺序排列（顶部 "美团外卖" 在底部 "确认支付" 之前）
+        #expect(store.latestScreenText.map(\.text) == ["美团外卖", "确认支付 ¥38.00"])
+        let promptStr = ScreenOCRFormatter.formatPrompt(store.latestScreenText)
+        #expect(promptStr.contains("#1 \"美团外卖\""))
+        #expect(promptStr.contains("#2 \"确认支付 ¥38.00\""))
+    }
+
+    // MARK: - Item 3: Real AI Planner (Remote LLM + OCR Fallback + Connection Test)
+
+    @Test("Item 3: 云端大模型 JSON 规划、拒绝桌面动作、错误平稳回退与连接测试")
+    @MainActor
+    func hybridMobilePlannerRemoteAndFallback() async throws {
+        let http = MockHTTPTransport()
+        let planner = HybridMobilePlanner(http: http)
+
+        // 1) 正常 JSON（带 Markdown 代码块），含合法 tap + 非法 shell（应被过滤掉）
+        let modelJSON = """
+        ```json
+        {
+          "title": "打开设置蓝牙",
+          "reply": "我已看到当前界面，帮你点开蓝牙设置。",
+          "steps": [
+            {
+              "title": "点击蓝牙项",
+              "detail": "点击屏幕中的蓝牙菜单",
+              "target_app": "设置",
+              "target_label": "蓝牙",
+              "action": {"type": "tap", "x": 500, "y": 420, "label": "蓝牙"}
+            },
+            {
+              "title": "非法桌面命令",
+              "detail": "尝试执行 shell",
+              "target_app": "Terminal",
+              "action": {"type": "shell", "command": "rm -rf /"}
+            }
+          ]
+        }
+        ```
+        """
+        let envelope: [String: Any] = [
+            "choices": [
+                ["message": ["content": modelJSON]]
+            ]
+        ]
+        let envelopeData = try JSONSerialization.data(withJSONObject: envelope)
+        await http.configure(statusCode: 200, jsonString: String(decoding: envelopeData, as: UTF8.self))
+
+        let input = MobilePlanInput(
+            goal: "帮我打开蓝牙",
+            mode: .demo,
+            screenLines: [ScreenOCRLine(text: "蓝牙", box: ScreenNormRect(x: 0.4, y: 0.4, width: 0.2, height: 0.04))],
+            screenJPEG: nil,
+            recentMessages: [],
+            textInputStrategy: .hidUnicode,
+            aiConfig: AIConfig(baseURL: "https://api.deepseek.com/v1", model: "deepseek-chat", sendScreenImage: false, enabled: true),
+            apiKey: "sk-test-123",
+            cloudHost: "ohmydive.dot.cc"
+        )
+        let out = await planner.plan(input)
+        #expect(out.source == .remoteLLM)
+        #expect(out.planTitle == "打开设置蓝牙")
+        #expect(out.steps.count == 2)
+        if case let .tap(x, y, label) = out.steps[0].action {
+            #expect(abs(x - 0.5) < 0.001)
+            #expect(abs(y - 0.42) < 0.001)
+            #expect(label == "蓝牙")
+        } else {
+            Issue.record("Expected translated tap action")
+        }
+        // 非法 shell 动作必须被安全过滤为 nil
+        #expect(out.steps[1].action == nil)
+
+        // 验证请求带了 Bearer Token 与 OCR 内容
+        let sentReq = try #require(await http.capturedRequests.first)
+        #expect(sentReq.value(forHTTPHeaderField: "Authorization") == "Bearer sk-test-123")
+        let reqBody = String(decoding: sentReq.httpBody ?? Data(), as: UTF8.self)
+        #expect(reqBody.contains("蓝牙"))
+
+        // 2) HTTP 500 时平稳回退端侧 Vision OCR（不崩溃、不丢上下文）
+        await http.configure(statusCode: 500, jsonString: "upstream unavailable")
+        let fallbackOut = await planner.plan(input)
+        #expect(fallbackOut.source == .onDeviceVision)
+        #expect(fallbackOut.fallbackNotice?.contains("HTTP 500") == true)
+        #expect(fallbackOut.reply.contains("蓝牙"))
+
+        // 3) testConnection 成功与缺 Key 报错
+        let okResp = #"{"choices":[{"message":{"content":"OK"}}]}"#
+        await http.configure(statusCode: 200, jsonString: okResp)
+        let testMsg = try await planner.testConnection(config: AIConfig(), apiKey: "sk-test-123")
+        #expect(testMsg.contains("连接正常"))
+
+        await #expect(throws: PlannerConnectionError.missingAPIKey) {
+            _ = try await planner.testConnection(config: AIConfig(), apiKey: "   ")
+        }
+    }
+
+    // MARK: - Item 4: Real Voice Input & Urgent Voice Stop
+
+    @Test("Item 4: 语音听写提交、权限拒绝提示与执行中语音急停")
+    @MainActor
+    func voiceInputAndUrgentVoiceStop() async {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ohmydive-voice-\(UUID().uuidString)")
+        let store = DiveSessionStore(bridge: AppGroupBridge(directory: dir))
+        var startCount = 0
+        var stopCount = 0
+        store.onRequestVoiceStart = { startCount += 1 }
+        store.onRequestVoiceStop = { stopCount += 1 }
+
+        // 开始录音 -> 收到实时文字 -> 点发送提交任务
+        store.toggleVoiceInput()
+        #expect(startCount == 1)
+        #expect(store.isVoiceListening == true)
+
+        await store.handleVoicePartialTranscript("帮我点一杯少冰美式")
+        #expect(store.voiceTranscript == "帮我点一杯少冰美式")
+
+        store.mode = .demo
+        await store.commitVoiceTranscript("帮我点一杯少冰美式")
+        #expect(store.pendingApproval?.category == .payment)
+        #expect(store.isExecuting == true)
+
+        // 执行中再次开启语音并喊出「别动停止」-> 立刻触发紧急停止
+        store.toggleVoiceInput()
+        await store.handleVoicePartialTranscript("快停止别动")
+        #expect(store.isExecuting == false)
+        #expect(store.pendingApproval == nil)
+        #expect(store.statusBanner?.contains("语音急停") == true)
+        #expect(stopCount >= 1)
+
+        // 权限被拒绝时给出明确错误并退出录音态
+        store.reportVoiceError("未获得麦克风权限")
+        #expect(store.isVoiceListening == false)
+        #expect(store.voiceError == "未获得麦克风权限")
+        #expect(store.statusBanner == "未获得麦克风权限")
+    }
+
+    // MARK: - Item 5: ActivityKit Live Activity Sync & AppGroup Return Path
+
+    @Test("Item 5: 灵动岛实时同步回调与锁屏审批/急停指令回传闭环")
+    @MainActor
+    func liveActivitySyncAndExtensionRoundTrip() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ohmydive-la-\(UUID().uuidString)")
+        let bridge = AppGroupBridge(directory: dir)
+        let store = DiveSessionStore(
+            actuator: MockHardwareActuator(connected: true, simulatedLatencyMs: 0),
+            bridge: bridge
+        )
+        store.mode = .demo
+
+        var snapshots: [SharedLiveActivitySnapshot] = []
+        store.onLiveActivitySync = { snapshots.append($0) }
+
+        await store.submitUserPrompt("帮我点一杯少冰美式，到付款前停下")
+        let pending = try #require(store.pendingApproval)
+        #expect(snapshots.contains { $0.pendingApproval?.id == pending.id })
+
+        // 模拟灵动岛按钮点击「我来接手」通过 AppGroupBridge 回传
+        try bridge.writeApprovalDecision(SharedApprovalAction(approvalId: pending.id, decision: .userTakeover))
+        await store.pollSharedExtensionCommands()
+        #expect(store.pendingApproval == nil)
+        #expect(store.isExecuting == false)
+        #expect(snapshots.last?.isRunning == false)
+
+        // 再模拟锁屏点击「停止」
+        await store.submitUserPrompt("帮我点一杯少冰美式，到付款前停下")
+        #expect(store.isExecuting == true)
+        try bridge.signalStop()
+        await store.pollSharedExtensionCommands()
+        #expect(store.isExecuting == false)
+        #expect(store.statusBanner?.contains("灵动岛") == true)
+    }
+
+    // MARK: - Item 6: SafetyGuard All Branches & EveryAction Mode
+
+    @Test("Item 6: 安全护栏 4 类高危、每步确认模式与拒绝停止分支")
+    @MainActor
+    func safetyGuardEveryActionAndDenyBranch() async {
+        let strictGuard = SafetyGuard(level: .everyAction)
+        let ordinaryTap = strictGuard.evaluate(
+            action: .tap(xNorm: 0.2, yNorm: 0.3, label: "下一步"),
+            targetLabel: "下一步",
+            screenContext: "引导页",
+            appName: "备忘录"
+        )
+        #expect(ordinaryTap?.category == .manualConfirm)
+
+        let normalGuard = SafetyGuard(level: .highRiskOnly)
+        let extSend = normalGuard.evaluate(
+            action: .tap(xNorm: 0.9, yNorm: 0.9, label: "发送消息"),
+            targetLabel: "发送消息",
+            screenContext: "微信",
+            appName: "微信"
+        )
+        #expect(extSend?.category == .externalSend)
+
+        // 验证拒绝并停止分支
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ohmydive-deny-\(UUID().uuidString)")
+        let store = DiveSessionStore(
+            actuator: MockHardwareActuator(connected: true, simulatedLatencyMs: 0),
+            bridge: AppGroupBridge(directory: dir)
+        )
+        store.mode = .demo
+        await store.submitUserPrompt("帮我点一杯少冰美式")
+        #expect(store.pendingApproval?.category == .payment)
+        await store.resolveApproval(.denyAndStop)
+        #expect(store.isExecuting == false)
+        #expect(store.activePlan?.steps.last?.state == .cancelled)
+    }
+
+    // MARK: - Item 7: ESP32 Per-Channel HID Status + AssistiveTouch Hint + BLE Phases
+
+    @Test("Item 7: ESP32 按通道订阅状态解码、AssistiveTouch 提示与蓝牙状态同步")
+    @MainActor
+    func esp32PerChannelStatusAndBLEPhase() throws {
+        // 解析与固件 dial_app.cpp 完全一致的完整状态 JSON（含 sub_touch=false）
+        let line = #"{"t":"status","product":"OhMyDive-Click","hw":"M5StopWatch-ESP32S3","ui":"lvgl","ble_connected":true,"ble_encrypted":true,"hid_ready":true,"sub_touch":false,"sub_kbd":true,"sub_consumer":true,"sub_mouse":false,"gatt_sub":true,"emergency_stopped":false,"wifi":false,"battery":92,"actions":7,"heap":165000}"#
+        let decoded = try #require(ESP32WireProtocol.decodeEventLine(line))
+        guard case let .status(st) = decoded else {
+            Issue.record("Expected status event")
+            return
+        }
+        #expect(st.uiMode == "lvgl")
+        #expect(st.subTouch == false)
+        #expect(st.subKeyboard == true)
+        #expect(st.subConsumer == true)
+        #expect(st.subMouse == false)
+        #expect(st.needsAssistiveTouchHint == true)
+        #expect(st.withEmergencyStopped(true).subKeyboard == true)
+
+        // 验证蓝牙关闭 / 无权限反馈
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ohmydive-ble-\(UUID().uuidString)")
+        let store = DiveSessionStore(bridge: AppGroupBridge(directory: dir))
+        store.updateBLEPhase(.poweredOff, banner: "系统蓝牙尚未开启")
+        #expect(store.blePhase == .poweredOff)
+        #expect(store.hardwareStatus.isConnected == false)
+        #expect(store.statusBanner == "系统蓝牙尚未开启")
+    }
+
+    // MARK: - Item 8: Demo Virtual Phone Canvas + Status Banner
+
+    @Test("Item 8: Demo 虚拟手机画布实时记录点击波纹、文字输入与高危高亮")
+    @MainActor
+    func demoVirtualCanvasUpdates() async {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ohmydive-demo-\(UUID().uuidString)")
+        let store = DiveSessionStore(
+            actuator: MockHardwareActuator(connected: true, simulatedLatencyMs: 0),
+            bridge: AppGroupBridge(directory: dir)
+        )
+        store.mode = .demo
+
+        await store.submitUserPrompt("在备忘录新建购物清单")
+        #expect(store.demoCanvas.typedBuffer.contains("购物清单"))
+        #expect(store.demoCanvas.rippleSequence >= 1)
+        #expect(store.demoCanvas.lastTapPoint != nil)
+
+        await store.submitUserPrompt("帮我点一杯少冰美式，到付款前停下")
+        #expect(store.demoCanvas.highlightPaymentButton == true)
+        #expect(store.demoCanvas.actionLog.contains { $0.contains("拦截") })
+
+        store.dismissStatusBanner()
+        #expect(store.statusBanner == nil)
+    }
+
+    // MARK: - Item 9: Preferences & Keychain Persistence Across Restarts
+
+    @Test("Item 9: UserDefaults 设置持久化、自定义技能增删与密钥安全隔离")
+    @MainActor
+    func preferencesAndSecretPersistenceAcrossRestart() throws {
+        let suiteName = "cc.dot.ohmydive.test.\(UUID().uuidString)"
+        defer { UserDefaults(suiteName: suiteName)?.removePersistentDomain(forName: suiteName) }
+
+        let prefsStore = UserDefaultsPreferencesStore(suiteName: suiteName)
+        let secretStore = InMemorySecretStore()
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ohmydive-persist-\(UUID().uuidString)")
+
+        // 第 1 次启动：修改所有配置 + 保存 Key + 新增自定义技能
+        let s1 = DiveSessionStore(
+            bridge: AppGroupBridge(directory: dir),
+            preferencesStore: prefsStore,
+            secretStore: secretStore
+        )
+        s1.hasAcceptedScreenPrivacyConsent = true
+        s1.darkThemePreferred = false
+        s1.safetyLevel = .everyAction
+        s1.textInputStrategy = .pasteboard
+        s1.hardwareStatus.touchMode = .assistiveMouse
+        s1.cloudConfig.mqttHost = "custom.ohmydive.test"
+        s1.aiConfig.model = "deepseek-reasoner"
+        s1.aiConfig.sendScreenImage = true
+        s1.addCustomSkill(title: "早报总结", prompt: "帮我总结早报重点", requiresHardware: false)
+        try s1.saveAPIKey("sk-secret-value-999")
+
+        // 验证 API Key 绝未明文写入 UserDefaults 偏好快照
+        let rawDefaults = UserDefaults(suiteName: suiteName)?.data(forKey: UserDefaultsPreferencesStore.storageKey)
+        let rawString = rawDefaults.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+        #expect(!rawString.contains("sk-secret-value-999"))
+
+        // 第 2 次冷启动：新实例自动恢复全部状态
+        let s2 = DiveSessionStore(
+            bridge: AppGroupBridge(directory: dir),
+            preferencesStore: prefsStore,
+            secretStore: secretStore
+        )
+        #expect(s2.hasAcceptedScreenPrivacyConsent == true)
+        #expect(s2.darkThemePreferred == false)
+        #expect(s2.safetyLevel == .everyAction)
+        #expect(s2.textInputStrategy == .pasteboard)
+        #expect(s2.hardwareStatus.touchMode == .assistiveMouse)
+        #expect(s2.cloudConfig.mqttHost == "custom.ohmydive.test")
+        #expect(s2.aiConfig.model == "deepseek-reasoner")
+        #expect(s2.aiConfig.sendScreenImage == true)
+        #expect(s2.hasAPIKey == true)
+        #expect(s2.skills.first?.title == "早报总结")
+
+        // 删除自定义技能并清除 Key 后再次重启验证生效
+        let customID = try #require(s2.skills.first(where: \.isCustom)?.id)
+        s2.deleteCustomSkill(id: customID)
+        try s2.clearAPIKey()
+
+        let s3 = DiveSessionStore(
+            bridge: AppGroupBridge(directory: dir),
+            preferencesStore: prefsStore,
+            secretStore: secretStore
+        )
+        #expect(s3.hasAPIKey == false)
+        #expect(s3.skills.contains(where: { $0.title == "早报总结" }) == false)
+    }
+
+    @Test("Item 2+3 实测: Apple Vision 端侧真实 OCR 识别图片文字 + Watchdog 画面停滞保护")
+    @MainActor
+    func realAppleVisionOCRAndWatchdogGuard() async throws {
+        // 1) 真实调用 Apple Vision VNRecognizeTextRequest 识别 CoreText 绘制的 JPEG
+        let jpeg = try #require(makeTestTextJPEG(text: "OHMYDIVE 2026"))
+        let lines = await AppleVisionTextRecognizer().recognizeText(inJPEG: jpeg)
+        let combined = lines.map(\.text).joined(separator: " ").uppercased()
+        #expect(combined.contains("OHMYDIVE"))
+        #expect(combined.contains("2026"))
+
+        // 2) 验证重复点击静止画面触发 LiveHarness ProgressWatchdog 自动停下
+        struct RepeatingTapPlanner: MobilePlanning {
+            func plan(_ input: MobilePlanInput) async -> MobilePlanOutput {
+                let steps = (0..<6).map { i in
+                    PlanStep(
+                        title: "重复点击同位置 #\(i + 1)",
+                        detail: "测试看门狗停滞检测",
+                        action: .tap(xNorm: 0.5, yNorm: 0.5, label: "刷新"),
+                        targetApp: "演示"
+                    )
+                }
+                return MobilePlanOutput(planTitle: "看门狗测试", reply: "", steps: steps, source: .offlineDemo)
+            }
+            func testConnection(config: AIConfig, apiKey: String) async throws -> String { "OK" }
+        }
+
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ohmydive-wd-\(UUID().uuidString)")
+        let store = DiveSessionStore(
+            actuator: MockHardwareActuator(connected: true, simulatedLatencyMs: 0),
+            bridge: AppGroupBridge(directory: dir),
+            planner: RepeatingTapPlanner()
+        )
+        store.mode = .demo
+        // 固定非零画面哈希模拟界面卡死完全没变化
+        store.latestFrameHash = 0xDEAD_BEEF
+        await store.submitUserPrompt("测试卡死检测")
+        #expect(store.harness.watchdog.strategySwitchCount >= 1 || store.statusBanner?.contains("看门狗") == true || store.statusBanner?.contains("暂停") == true)
+    }
+}

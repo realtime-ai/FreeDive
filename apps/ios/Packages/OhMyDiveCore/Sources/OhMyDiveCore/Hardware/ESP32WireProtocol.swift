@@ -29,9 +29,14 @@ public enum ScreenOrientation: String, Codable, Equatable, Sendable, CaseIterabl
 public struct ESP32DeviceStatus: Codable, Equatable, Sendable {
     public let product: String
     public let hardware: String
+    public let uiMode: String?
     public let bleConnected: Bool
     public let bleEncrypted: Bool
     public let hidReady: Bool
+    public let subTouch: Bool?
+    public let subKeyboard: Bool?
+    public let subConsumer: Bool?
+    public let subMouse: Bool?
     public let gattSubscribed: Bool
     public let emergencyStopped: Bool
     public let wifiConnected: Bool
@@ -42,9 +47,14 @@ public struct ESP32DeviceStatus: Codable, Equatable, Sendable {
     public init(
         product: String = "OhMyDive-Click",
         hardware: String = "M5StopWatch-ESP32S3",
+        uiMode: String? = nil,
         bleConnected: Bool,
         bleEncrypted: Bool,
         hidReady: Bool,
+        subTouch: Bool? = nil,
+        subKeyboard: Bool? = nil,
+        subConsumer: Bool? = nil,
+        subMouse: Bool? = nil,
         gattSubscribed: Bool,
         emergencyStopped: Bool,
         wifiConnected: Bool = false,
@@ -54,9 +64,14 @@ public struct ESP32DeviceStatus: Codable, Equatable, Sendable {
     ) {
         self.product = product
         self.hardware = hardware
+        self.uiMode = uiMode
         self.bleConnected = bleConnected
         self.bleEncrypted = bleEncrypted
         self.hidReady = hidReady
+        self.subTouch = subTouch
+        self.subKeyboard = subKeyboard
+        self.subConsumer = subConsumer
+        self.subMouse = subMouse
         self.gattSubscribed = gattSubscribed
         self.emergencyStopped = emergencyStopped
         self.wifiConnected = wifiConnected
@@ -70,12 +85,43 @@ public struct ESP32DeviceStatus: Codable, Equatable, Sendable {
         bleConnected && bleEncrypted && hidReady && !emergencyStopped
     }
 
+    /// 真机验证结论：iPhone 需开启「辅助功能 → 触控 → 辅助触控 (AssistiveTouch)」才会订阅 0x0D 触控通道。
+    public var needsAssistiveTouchHint: Bool {
+        bleConnected && bleEncrypted && subTouch == false
+    }
+
+    public func withEmergencyStopped(_ stopped: Bool) -> ESP32DeviceStatus {
+        ESP32DeviceStatus(
+            product: product,
+            hardware: hardware,
+            uiMode: uiMode,
+            bleConnected: bleConnected,
+            bleEncrypted: bleEncrypted,
+            hidReady: hidReady,
+            subTouch: subTouch,
+            subKeyboard: subKeyboard,
+            subConsumer: subConsumer,
+            subMouse: subMouse,
+            gattSubscribed: gattSubscribed,
+            emergencyStopped: stopped,
+            wifiConnected: wifiConnected,
+            battery: battery,
+            actionsSent: actionsSent,
+            freeHeap: freeHeap
+        )
+    }
+
     enum CodingKeys: String, CodingKey {
         case product
         case hardware = "hw"
+        case uiMode = "ui"
         case bleConnected = "ble_connected"
         case bleEncrypted = "ble_encrypted"
         case hidReady = "hid_ready"
+        case subTouch = "sub_touch"
+        case subKeyboard = "sub_kbd"
+        case subConsumer = "sub_consumer"
+        case subMouse = "sub_mouse"
         case gattSubscribed = "gatt_sub"
         case emergencyStopped = "emergency_stopped"
         case wifiConnected = "wifi"

@@ -7,46 +7,10 @@ import ActivityKit
 import AppIntents
 import WidgetKit
 
-public struct OhMyDiveActivityAttributes: ActivityAttributes {
-    public struct ContentState: Codable, Hashable {
-        public var stepSummary: String
-        public var completedSteps: Int
-        public var totalSteps: Int
-        public var needsApproval: Bool
-        public var approvalId: String?
-        public var approvalAppName: String?
-        public var approvalActionText: String?
-
-        public init(
-            stepSummary: String,
-            completedSteps: Int,
-            totalSteps: Int,
-            needsApproval: Bool = false,
-            approvalId: String? = nil,
-            approvalAppName: String? = nil,
-            approvalActionText: String? = nil
-        ) {
-            self.stepSummary = stepSummary
-            self.completedSteps = completedSteps
-            self.totalSteps = totalSteps
-            self.needsApproval = needsApproval
-            self.approvalId = approvalId
-            self.approvalAppName = approvalAppName
-            self.approvalActionText = approvalActionText
-        }
-    }
-
-    public var taskTitle: String
-
-    public init(taskTitle: String) {
-        self.taskTitle = taskTitle
-    }
-}
-
-/// 灵动岛与锁屏卡片上的无跳转交互按钮（点击直接通过 App Group 回传，不打断用户当前前台 App）
+/// 灵动岛与锁屏卡片上的无跳转交互按钮（点击直接通过 App Group + Darwin 通知回传，不打断用户当前前台 App）
 public struct DecideApprovalIntent: LiveActivityIntent {
-    public static var title: LocalizedStringResource = "确认或拒绝高危操作"
-    public static var openAppWhenRun: Bool = false
+    public static let title: LocalizedStringResource = "确认或拒绝高危操作"
+    public static let openAppWhenRun: Bool = false
 
     @Parameter(title: "Approval ID")
     public var approvalId: String
@@ -54,7 +18,10 @@ public struct DecideApprovalIntent: LiveActivityIntent {
     @Parameter(title: "Decision")
     public var decisionRaw: String
 
-    public init() {}
+    public init() {
+        self.approvalId = ""
+        self.decisionRaw = ApprovalDecision.denyAndStop.rawValue
+    }
 
     public init(approvalId: String, decision: ApprovalDecision) {
         self.approvalId = approvalId
@@ -72,8 +39,8 @@ public struct DecideApprovalIntent: LiveActivityIntent {
 }
 
 public struct StopTaskIntent: LiveActivityIntent {
-    public static var title: LocalizedStringResource = "停止当前任务"
-    public static var openAppWhenRun: Bool = false
+    public static let title: LocalizedStringResource = "停止当前任务"
+    public static let openAppWhenRun: Bool = false
 
     public init() {}
 
@@ -106,7 +73,10 @@ struct OhMyDiveLiveActivityWidget: Widget {
                         .foregroundStyle(.secondary)
                 }
 
-                if context.state.needsApproval, let app = context.state.approvalAppName, let action = context.state.approvalActionText, let id = context.state.approvalId {
+                if context.state.needsApproval,
+                   let app = context.state.approvalAppName,
+                   let action = context.state.approvalActionText,
+                   let id = context.state.approvalId {
                     Text("\(app) · 即将执行「\(action)」")
                         .font(.caption)
                     HStack(spacing: 8) {

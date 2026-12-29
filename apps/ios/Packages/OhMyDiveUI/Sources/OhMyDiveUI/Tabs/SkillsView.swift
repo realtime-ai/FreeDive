@@ -164,12 +164,28 @@ public struct SkillsView: View {
                     .frame(minHeight: 28, alignment: .topLeading)
             }
 
-            Text(skill.requiresHardware ? "需伴侣硬件" : "副驾即用")
-                .font(.system(size: 9.5, weight: .bold))
-                .padding(.horizontal, 7)
-                .padding(.vertical, 3)
-                .background(accent.opacity(0.14), in: Capsule())
-                .foregroundStyle(accent)
+            HStack {
+                Text(skill.requiresHardware ? "需伴侣硬件" : "副驾即用")
+                    .font(.system(size: 9.5, weight: .bold))
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
+                    .background(accent.opacity(0.14), in: Capsule())
+                    .foregroundStyle(accent)
+                Spacer()
+                if skill.isCustom {
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            store.deleteCustomSkill(id: skill.id)
+                        }
+                    } label: {
+                        Image(systemName: "trash")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("删除自定义技能")
+                }
+            }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .diveCard(cornerRadius: 18, padding: 13)
