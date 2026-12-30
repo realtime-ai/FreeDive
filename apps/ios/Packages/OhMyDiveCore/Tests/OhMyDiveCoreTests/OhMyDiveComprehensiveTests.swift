@@ -181,16 +181,17 @@ struct OhMyDiveComprehensiveTests {
             goal: "帮我打开蓝牙",
             mode: .demo,
             screenLines: [ScreenOCRLine(text: "蓝牙", box: ScreenNormRect(x: 0.4, y: 0.4, width: 0.2, height: 0.04))],
-            screenJPEG: nil,
+            screenJPEG: Data([0xFF, 0xD8, 0xFF, 0xD9]),
             recentMessages: [],
             textInputStrategy: .hidUnicode,
-            aiConfig: AIConfig(baseURL: "https://api.deepseek.com/v1", model: "deepseek-chat", sendScreenImage: false, enabled: true),
+            aiConfig: AIConfig(),
             apiKey: "sk-test-123",
             cloudHost: "ohmydive.dot.cc"
         )
         let out = await planner.plan(input)
         #expect(out.source == .remoteLLM)
         #expect(out.planTitle == "打开设置蓝牙")
+        #expect(out.modelUsed == "deepseek-flash")
         #expect(out.steps.count == 2)
         if case let .tap(x, y, label) = out.steps[0].action {
             #expect(abs(x - 0.5) < 0.001)
@@ -202,11 +203,16 @@ struct OhMyDiveComprehensiveTests {
         // 非法 shell 动作必须被安全过滤为 nil
         #expect(out.steps[1].action == nil)
 
-        // 验证请求带了 Bearer Token 与 OCR 内容
+        // 验证默认使用 deepseek-flash + 关闭思考 + json_object + Base64 截图 + Bearer Token
         let sentReq = try #require(await http.capturedRequests.first)
         #expect(sentReq.value(forHTTPHeaderField: "Authorization") == "Bearer sk-test-123")
+        let reqObj = try #require(try JSONSerialization.jsonObject(with: sentReq.httpBody ?? Data()) as? [String: Any])
+        #expect(reqObj["model"] as? String == "deepseek-flash")
+        #expect((reqObj["thinking"] as? [String: Any])?["type"] as? String == "disabled")
+        #expect((reqObj["response_format"] as? [String: Any])?["type"] as? String == "json_object")
         let reqBody = String(decoding: sentReq.httpBody ?? Data(), as: UTF8.self)
         #expect(reqBody.contains("蓝牙"))
+        #expect(reqBody.contains("data:image/jpeg;base64,"))
 
         // 2) HTTP 500 时平稳回退端侧 Vision OCR（不崩溃、不丢上下文）
         await http.configure(statusCode: 500, jsonString: "upstream unavailable")
@@ -215,11 +221,16 @@ struct OhMyDiveComprehensiveTests {
         #expect(fallbackOut.fallbackNotice?.contains("HTTP 500") == true)
         #expect(fallbackOut.reply.contains("蓝牙"))
 
-        // 3) testConnection 成功与缺 Key 报错
-        let okResp = #"{"choices":[{"message":{"content":"OK"}}]}"#
+        // 3) testConnection 成功（带 thinking disabled 与响应模型名）与缺 Key 报错
+        let okResp = #"{"model":"deepseek-flash","choices":[{"message":{"content":"OK"}}]}"#
         await http.configure(statusCode: 200, jsonString: okResp)
         let testMsg = try await planner.testConnection(config: AIConfig(), apiKey: "sk-test-123")
         #expect(testMsg.contains("连接正常"))
+        #expect(testMsg.contains("deepseek-flash"))
+        let testReq = try #require(await http.capturedRequests.last)
+        let testObj = try #require(try JSONSerialization.jsonObject(with: testReq.httpBody ?? Data()) as? [String: Any])
+        #expect(testObj["model"] as? String == "deepseek-flash")
+        #expect((testObj["thinking"] as? [String: Any])?["type"] as? String == "disabled")
 
         await #expect(throws: PlannerConnectionError.missingAPIKey) {
             _ = try await planner.testConnection(config: AIConfig(), apiKey: "   ")
@@ -1021,5 +1032,217 @@ struct OhMyDiveComprehensiveTests {
         #expect(ocr.callCount == 2)
         #expect(store.latestScreenText.first?.text == "Frame-3-Call-2")
         #expect(store.activeFrameScreenText.first?.text == "Frame-3-Call-2")
+    }
+
+    @Test("DeepSeek Flash 升级迁移: 旧版 v1 deepseek-chat 配置自动升级为 deepseek-flash 并开启截图，且尊重后续手动修改")
+    @MainActor
+    func legacyV1DeepSeekChatMigratesToDeepSeekFlash() throws {
+        let suiteName = "cc.dot.ohmydive.migrate.\(UUID().uuidString)"
+        defer { UserDefaults(suiteName: suiteName)?.removePersistentDomain(forName: suiteName) }
+
+        // 模拟旧版 App 已写入的 v1 JSON（无 schemaVersion，model=deepseek-chat，sendScreenImage=false）
+        let legacyJSON = """
+        {
+          "hasAcceptedScreenPrivacyConsent": true,
+          "cloudConfig": {
+            "endpoint": "https://ohmydive.dot.cc",
+            "mqttHost": "ohmydive.dot.cc",
+            "mqttPort": 8883,
+            "useTLS": true,
+            "uploadFramesToCloud": false
+          },
+          "aiConfig": {
+            "baseURL": "https://api.deepseek.com/v1",
+            "model": "deepseek-chat",
+            "sendScreenImage": false,
+            "enabled": true
+          },
+          "safetyLevel": "high_risk_only",
+          "textInputStrategy": "hid_unicode",
+          "touchMode": "digitizer_0x0d",
+          "darkThemePreferred": true,
+          "customSkills": []
+        }
+        """
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defaults.set(Data(legacyJSON.utf8), forKey: UserDefaultsPreferencesStore.storageKey)
+
+        let prefsStore = UserDefaultsPreferencesStore(suiteName: suiteName)
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ohmydive-mig-\(UUID().uuidString)")
+        let upgraded = DiveSessionStore(bridge: AppGroupBridge(directory: dir), preferencesStore: prefsStore)
+        #expect(upgraded.aiConfig.model == "deepseek-flash")
+        #expect(upgraded.aiConfig.sendScreenImage == true)
+        #expect(prefsStore.load()?.schemaVersion == PersistedAppPreferences.currentSchemaVersion)
+
+        // 升级完成后，若用户主动改回其它模型或关闭视觉截图，下次启动必须尊重用户选择
+        upgraded.aiConfig.model = "deepseek-chat"
+        upgraded.aiConfig.sendScreenImage = false
+        let relaunched = DiveSessionStore(bridge: AppGroupBridge(directory: dir), preferencesStore: prefsStore)
+        #expect(relaunched.aiConfig.model == "deepseek-chat")
+        #expect(relaunched.aiConfig.sendScreenImage == false)
+    }
+
+    @Test("Real-device fix: 规划期间同一帧端侧 OCR 补齐不误判为换页")
+    @MainActor
+    func sameFrameLateOCRDoesNotInvalidateHardwarePlan() async {
+        let gate = AsyncPauseGate()
+        let actuator = MockHardwareActuator(connected: true, simulatedLatencyMs: 0)
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ohmydive-lateocr-\(UUID().uuidString)")
+        let store = DiveSessionStore(
+            actuator: actuator,
+            bridge: AppGroupBridge(directory: dir),
+            planner: GatedTimingPlanner(gate: gate, stepCount: 1)
+        )
+        store.mode = .hardware
+        let epoch = store.beginScreenShareEpoch()
+        store.startScreenShareSession()
+        store.recordCapturedFrame(sent: true, width: 540, height: 1170, jpegData: Data([1, 2, 3]), frameHash: 42, shareEpoch: epoch)
+        let frameSeq = store.observationSequence
+
+        let task = Task { await store.submitUserPrompt("Click target") }
+        #expect(await waitUntilPaused(gate))
+        // 规划器尚未返回时，同一帧的端侧 OCR 结果回填（画面本身未变）
+        store.updateScreenOCR(
+            [ScreenOCRLine(text: "伴侣", box: ScreenNormRect(x: 0.7, y: 0.9, width: 0.2, height: 0.05))],
+            forObservationSequence: frameSeq
+        )
+        await gate.release()
+        await task.value
+
+        #expect((await actuator.recordedReceipts()).count == 1)
+    }
+
+    @Test("Cross-app auto-loop: 自动多步看屏循环、中文剪贴板粘贴+回车与拼音兜底")
+    @MainActor
+    func autoContinueHardwareLoopAndChineseInput() async throws {
+        actor TwoStepCrossAppPlanner: MobilePlanning {
+            var seenHistoryCounts: [Int] = []
+            func plan(_ input: MobilePlanInput) async -> MobilePlanOutput {
+                seenHistoryCounts.append(input.executedActions.count)
+                if input.executedActions.isEmpty {
+                    return MobilePlanOutput(
+                        planTitle: "搜索复仇者联盟",
+                        reply: "正在输入搜索词",
+                        steps: [
+                            PlanStep(
+                                title: "输入复仇者联盟并回车",
+                                detail: "在搜索框输入电影名",
+                                action: .typeText(text: "复仇者联盟\n", strategy: .hidUnicode),
+                                targetApp: "大众点评"
+                            )
+                        ],
+                        source: .remoteLLM,
+                        modelUsed: "deepseek-flash",
+                        isDone: false
+                    )
+                }
+                return MobilePlanOutput(
+                    planTitle: "搜索复仇者联盟",
+                    reply: "已查到复仇者联盟最新影评",
+                    steps: [
+                        PlanStep(title: "查看影评完成", detail: "已展示影评列表", action: nil, targetApp: "大众点评")
+                    ],
+                    source: .remoteLLM,
+                    modelUsed: "deepseek-flash",
+                    isDone: true
+                )
+            }
+            func testConnection(config: AIConfig, apiKey: String) async throws -> String { "OK" }
+        }
+
+        let actuator = MockHardwareActuator(connected: true, simulatedLatencyMs: 0)
+        let planner = TwoStepCrossAppPlanner()
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ohmydive-autoloop-\(UUID().uuidString)")
+        let store = DiveSessionStore(
+            actuator: actuator,
+            bridge: AppGroupBridge(directory: dir),
+            planner: planner,
+            textRecognizer: EmptyOCRRecognizer()
+        )
+        store.mode = .hardware
+        store.autoContinueHardwareLoop = true
+
+        var pastedTexts: [String] = []
+        store.onPreparePasteboardText = { text in
+            pastedTexts.append(text)
+            return true
+        }
+
+        let epoch = store.beginScreenShareEpoch()
+        store.startScreenShareSession()
+        store.recordCapturedFrame(sent: true, width: 540, height: 1170, jpegData: Data([1, 2]), frameHash: 11, shareEpoch: epoch)
+
+        // 模拟 Step 1 执行后 120ms 到达新屏幕帧，触发自动推进第 2 轮规划并收口
+        let frameFeeder = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(280))
+            store.recordCapturedFrame(sent: true, width: 540, height: 1170, jpegData: Data([3, 4]), frameHash: 22, shareEpoch: epoch)
+        }
+        await store.submitUserPrompt("在大众点评看复仇者联盟影评")
+        await frameFeeder.value
+
+        #expect(pastedTexts == ["复仇者联盟"])
+        let receipts = await actuator.recordedReceipts()
+        // 中文通过 Cmd+V 粘贴 + Enter 提交，共 2 条底层 HID 快捷键动作
+        #expect(receipts.count == 2)
+        if case let .hotkey(keys) = receipts[0].action {
+            #expect(keys == ["cmd", "v"])
+        } else {
+            Issue.record("Expected Cmd+V paste hotkey for Chinese text")
+        }
+        if case let .hotkey(keys) = receipts[1].action {
+            #expect(keys == ["enter"])
+        } else {
+            Issue.record("Expected Enter hotkey after submit=true")
+        }
+        #expect(await planner.seenHistoryCounts == [0, 1])
+        #expect(store.activePlan?.isFinished == true)
+        #expect(store.messages.last?.text.contains("复仇者联盟") == true)
+        #expect(DiveSessionStore.transliterateToASCIIPinyin("复仇者联盟") == "fuchouzhelianmeng")
+    }
+
+    @Test("Real-device fix: SafetyGuard 英文词边界不误杀 dianping/shopping，且全面屏 Home 自动转底部上滑")
+    @MainActor
+    func safetyGuardWordBoundaryAndSwipeHomeTranslation() async {
+        let guardEngine = SafetyGuard(level: .highRiskOnly)
+        // "dianping" 包含 "pin"、"shopping" 包含 "pin"、"poster" 包含 "post"，均不应误报高危
+        #expect(guardEngine.evaluate(action: .typeText(text: "dianping"), targetLabel: nil, screenContext: "搜索大众点评", appName: "Spotlight") == nil)
+        #expect(guardEngine.evaluate(action: .tap(xNorm: 0.5, yNorm: 0.5, label: "shopping"), targetLabel: "shopping", screenContext: "逛商城", appName: "App") == nil)
+        #expect(guardEngine.evaluate(action: .tap(xNorm: 0.5, yNorm: 0.5, label: "poster"), targetLabel: "poster", screenContext: "电影海报", appName: "大众点评") == nil)
+        // 真正的 PIN / OTP / 支付仍必须精准拦截
+        #expect(guardEngine.evaluate(action: .typeText(text: "1234"), targetLabel: "Enter PIN", screenContext: "SIM PIN", appName: "设置")?.category == .credential)
+        #expect(guardEngine.evaluate(action: .tap(xNorm: 0.5, yNorm: 0.9, label: "确认支付 ¥38.00"), targetLabel: "确认支付 ¥38.00", screenContext: "订单页", appName: "美团")?.category == .payment)
+
+        // 开启 useSwipeGestureForHome 时，硬件模式执行 .home 自动下发全面屏底部上滑手势
+        struct HomePlanner: MobilePlanning {
+            func plan(_ input: MobilePlanInput) async -> MobilePlanOutput {
+                MobilePlanOutput(
+                    planTitle: "回主屏",
+                    reply: "已回主屏",
+                    steps: [PlanStep(title: "回主屏", detail: "退出当前应用", action: .home, targetApp: "SpringBoard")],
+                    source: .remoteLLM,
+                    isDone: true
+                )
+            }
+            func testConnection(config: AIConfig, apiKey: String) async throws -> String { "OK" }
+        }
+        let actuator = MockHardwareActuator(connected: true, simulatedLatencyMs: 0)
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ohmydive-swipehome-\(UUID().uuidString)")
+        let store = DiveSessionStore(actuator: actuator, bridge: AppGroupBridge(directory: dir), planner: HomePlanner())
+        store.mode = .hardware
+        store.useSwipeGestureForHome = true
+        store.latestFrameJPEG = Data([1, 2, 3])
+        store.latestFrameHash = 77
+        await store.submitUserPrompt("回主屏")
+
+        let receipts = await actuator.recordedReceipts()
+        #expect(receipts.count == 1)
+        if case let .swipe(fx, fy, tx, ty, _) = receipts[0].action {
+            #expect(abs(fx - 0.5) < 0.01)
+            #expect(fy > 0.95)
+            #expect(abs(tx - 0.5) < 0.01)
+            #expect(ty < 0.55)
+        } else {
+            Issue.record("Expected bottom-edge swipe gesture for Face ID Home")
+        }
     }
 }

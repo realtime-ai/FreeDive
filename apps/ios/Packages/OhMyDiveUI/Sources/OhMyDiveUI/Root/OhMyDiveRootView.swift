@@ -207,6 +207,7 @@ public struct OhMyDiveRootView<ScreenShareAccessory: View>: View {
                     }
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 11)
+                    .contentShape(Capsule())
                     .foregroundStyle(isSelected ? .white : .secondary)
                     .background {
                         if isSelected {

@@ -143,8 +143,22 @@ public struct SafetyGuard: Sendable {
 
     private static func firstMatch(in text: String, keywords: [String]) -> String? {
         for kw in keywords {
-            if text.contains(kw) { return kw }
+            if matchesKeyword(kw, in: text) { return kw }
         }
         return nil
+    }
+
+    /// 英文短词（如 "pin" / "pay" / "post" / "send"）按 ASCII 词边界匹配，避免把 "dianping" / "shopping" / "poster" 误判为高危词；
+    /// 中文关键词与货币符号（¥/$）继续保持全串子串匹配。
+    private static func matchesKeyword(_ keyword: String, in text: String) -> Bool {
+        let isASCIIWord = keyword.unicodeScalars.allSatisfy { scalar in
+            scalar.isASCII && (CharacterSet.alphanumerics.contains(scalar) || scalar == " ")
+        }
+        guard isASCIIWord else {
+            return text.contains(keyword)
+        }
+        let escaped = NSRegularExpression.escapedPattern(for: keyword)
+        let pattern = "(?<![a-z0-9])\(escaped)(?![a-z0-9])"
+        return text.range(of: pattern, options: .regularExpression) != nil
     }
 }

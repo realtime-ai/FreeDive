@@ -77,7 +77,7 @@ public struct SettingsSheet: View {
                                 Text("模型名称")
                                     .font(.system(size: 13, weight: .medium))
                                 Spacer()
-                                TextField("deepseek-chat", text: $modelDraft)
+                                TextField(AIConfig.defaultModel, text: $modelDraft)
                                     .textFieldStyle(.plain)
                                     .multilineTextAlignment(.trailing)
                                     .font(.system(size: 12, design: .monospaced))
@@ -89,6 +89,12 @@ public struct SettingsSheet: View {
                                 .font(.system(size: 13, weight: .medium))
                                 .toggleStyle(.switch)
                                 .tint(DiveTheme.aquaGlow)
+
+                            if store.aiConfig.isDeepSeekFlashModel {
+                                Text("已启用 DeepSeek 最新 Flash 多模态模型（自动关闭慢思考以降低真机操作延迟）")
+                                    .font(.system(size: 10.5))
+                                    .foregroundStyle(.secondary)
+                            }
 
                             Divider()
 
@@ -247,6 +253,17 @@ public struct SettingsSheet: View {
                     .padding(.horizontal, 18)
                     .padding(.bottom, 24)
                 }
+            }
+        }
+        .onDisappear {
+            applyDrafts()
+        }
+        .onChange(of: store.aiConfig) { _, newConfig in
+            if baseURLDraft != newConfig.baseURL {
+                baseURLDraft = newConfig.baseURL
+            }
+            if modelDraft != newConfig.model {
+                modelDraft = newConfig.model
             }
         }
     }

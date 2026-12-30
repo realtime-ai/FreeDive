@@ -229,6 +229,16 @@ public final class DiveSessionStore {
     public var onRequestVoiceStart: (() -> Void)?
     public var onRequestVoiceStop: (() -> Void)?
     public var onLiveActivitySync: ((SharedLiveActivitySnapshot) -> Void)?
+    public var onBeforePlanCapture: (() async -> Void)?
+    public var onPreparePasteboardText: ((String) -> Bool)?
+    public var onTraceEvent: ((String) -> Void)?
+
+    /// 开启后，硬件模式每执行完 1 步物理动作会自动等待 ScreenCaptureKit 下一帧到达，再重新规划并推进跨 App 多步任务（始终严格保持每帧最多 1 步硬件动作的安全边界）。
+    public var autoContinueHardwareLoop: Bool = false
+    /// 全面屏 iPhone（Face ID）实测表明 App 内硬件 0x0C Home / Cmd+H 常被系统忽略，开启后将 `.home` 自动翻译为底部边缘上滑手势。
+    public var useSwipeGestureForHome: Bool = false
+    public var maxAutoHardwareSteps: Int = 30
+    public private(set) var autoHardwareStepCount: Int = 0
 
     // 实时屏幕与视觉识别状态
     public var screenMetrics = ScreenShareMetrics()
@@ -307,6 +317,8 @@ public final class DiveSessionStore {
     public var isTestingAIConnection: Bool = false
     public var hasAPIKey: Bool = false
     public var lastPlanSource: PlanSource = .offlineDemo
+    public private(set) var lastModelUsed: String?
+    public private(set) var lastPlanLatencyMs: Int?
     public var statusBanner: String?
 
     // 真实 ESP32 伴侣硬件与 LiveHarness 共享状态
@@ -338,12 +350,44 @@ public final class DiveSessionStore {
         let jpegBytes: Data?
         let ocrTexts: [String]
         let shareEpoch: UInt64
+
+        /// 比较物理屏幕帧本身是否未变（同一帧的端侧 OCR 稍后补齐不算画面漂移）。
+        func isSameScreenFrame(as other: ScreenObservationSnapshot) -> Bool {
+            sequence == other.sequence
+                && frameHash == other.frameHash
+                && jpegBytes == other.jpegBytes
+                && shareEpoch == other.shareEpoch
+        }
+
+        /// 判断在自动跨 App 循环中，新帧是否仍属于同一页面（如美团/大众点评轮播广告或备忘录光标闪烁，而非真正换页）。
+        func isCompatibleSamePage(as other: ScreenObservationSnapshot, targetLabel: String?) -> Bool {
+            guard shareEpoch == other.shareEpoch else { return false }
+            if isSameScreenFrame(as: other) { return true }
+            let oldSet = Set(other.ocrTexts)
+            let newSet = Set(ocrTexts)
+            guard !oldSet.isEmpty, !newSet.isEmpty else { return false }
+            if let label = targetLabel?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !label.isEmpty,
+               other.ocrTexts.contains(where: { $0.contains(label) }),
+               !ocrTexts.contains(where: { $0.contains(label) }) {
+                return false
+            }
+            let overlap = oldSet.intersection(newSet).count
+            let ratio = Double(overlap) / Double(min(oldSet.count, newSet.count))
+            return ratio >= 0.55
+        }
     }
 
     private var pausedStepIndex: Int?
     private var activeTurnGeneration: UInt64 = 0
     private var activeGoalText: String = ""
     private var pendingPlanReply: String?
+    private var activePlanReportedDone: Bool = true
+    private var executedStepHistory: [String] = []
+    private var consecutiveWaitCycles: Int = 0
+    private var consecutiveStaleReplans: Int = 0
+    private var lastExecutedActionSummary: String?
+    private var consecutiveSameActionCount: Int = 0
     private var activePlanObservation: ScreenObservationSnapshot?
     private var activePlanHasExecutedHardwareAction: Bool = false
     private var pendingApprovalObservation: ScreenObservationSnapshot?
@@ -375,7 +419,9 @@ public final class DiveSessionStore {
     /// 硬件下发前的最终同步复核（位于所有 `await` 之后、调用 `runner.execute` 之前，杜绝 TOCTOU 窗口）。
     private func validateHardwareDispatch(
         generation: UInt64,
-        expectedObservation: ScreenObservationSnapshot?
+        expectedObservation: ScreenObservationSnapshot?,
+        action: HardwareAction? = nil,
+        targetLabel: String? = nil
     ) -> String? {
         guard generation == activeTurnGeneration else { return "任务已切换或中止" }
         guard mode == .hardware else { return "当前已退出硬件模式" }
@@ -383,10 +429,28 @@ public final class DiveSessionStore {
         guard lastPlanSource == .remoteLLM else { return "离线演示回退禁止下发物理硬件" }
         guard hasLiveScreenFrame else { return "当前未收到实时屏幕画面或已停止共享，已拒绝盲操作" }
         guard let expected = expectedObservation else { return "当前计划未绑定有效屏幕观测，已拒绝执行" }
-        guard captureObservationSnapshot() == expected else {
-            return "等待期间屏幕画面或共享会话已变化，原规划坐标已作废"
+        let current = captureObservationSnapshot()
+        if current.isSameScreenFrame(as: expected) {
+            return nil
         }
-        return nil
+        if autoContinueHardwareLoop && current.shareEpoch == expected.shareEpoch {
+            if let action, Self.isCoordinateIndependentAction(action) {
+                return nil
+            }
+            if current.isCompatibleSamePage(as: expected, targetLabel: targetLabel) {
+                return nil
+            }
+        }
+        return "等待期间屏幕画面或共享会话已变化，原规划坐标已作废"
+    }
+
+    private static func isCoordinateIndependentAction(_ action: HardwareAction) -> Bool {
+        switch action {
+        case .hotkey, .home, .typeText, .emergencyStop:
+            return true
+        case .tap, .longPress, .swipe:
+            return false
+        }
     }
 
     private func captureObservationSnapshot() -> ScreenObservationSnapshot {
@@ -438,14 +502,18 @@ public final class DiveSessionStore {
         self.planner = planner
         self.textRecognizer = textRecognizer
 
-        hydrateFromPersistence()
+        let migratedPreferences = hydrateFromPersistence()
         self.isHydrating = false
+        if migratedPreferences {
+            persistPreferencesIfReady()
+        }
         syncHardwareStatusForMode()
     }
 
     // MARK: - Persistence & API Key Management
 
-    private func hydrateFromPersistence() {
+    private func hydrateFromPersistence() -> Bool {
+        var didMigrate = false
         if let saved = preferencesStore.load() {
             hasAcceptedScreenPrivacyConsent = saved.hasAcceptedScreenPrivacyConsent
             cloudConfig = saved.cloudConfig
@@ -457,8 +525,23 @@ public final class DiveSessionStore {
             if !saved.customSkills.isEmpty {
                 skills = saved.customSkills + SkillItem.defaultCatalog
             }
+            if saved.schemaVersion < PersistedAppPreferences.currentSchemaVersion {
+                let normalizedModel = aiConfig.model.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                let legacyDeepSeekDefaults: Set<String> = [
+                    "",
+                    "deepseek-chat",
+                    "deepseek-v4-flash",
+                    "deepseek-v4-flash-vision-exp"
+                ]
+                if aiConfig.isDeepSeekEndpoint && legacyDeepSeekDefaults.contains(normalizedModel) {
+                    aiConfig.model = AIConfig.defaultModel
+                    aiConfig.sendScreenImage = true
+                }
+                didMigrate = true
+            }
         }
         hasAPIKey = (secretStore.loadSecret(account: Self.apiKeySecretAccount) != nil)
+        return didMigrate
     }
 
     private func persistPreferencesIfReady() {
@@ -971,8 +1054,16 @@ public final class DiveSessionStore {
         lastHardwareExecutedObservation = nil
         awaitingFreshObservation = false
         forceApprovalNextStep = false
+        activePlanReportedDone = true
+        executedStepHistory = []
+        autoHardwareStepCount = 0
+        consecutiveWaitCycles = 0
+        consecutiveStaleReplans = 0
+        lastExecutedActionSummary = nil
+        consecutiveSameActionCount = 0
         isPlanning = true
         isExecuting = true
+        onTraceEvent?("PROMPT start mode=\(mode.rawValue) goal=\(prompt)")
 
         await planAndRun(goal: prompt, generation: launch.generation, forceApprovalForFirstAction: false)
     }
@@ -985,7 +1076,7 @@ public final class DiveSessionStore {
             return
         }
         let currentObs = captureObservationSnapshot()
-        if let prevObs = lastHardwareExecutedObservation, prevObs == currentObs {
+        if let prevObs = lastHardwareExecutedObservation, prevObs.isSameScreenFrame(as: currentObs) {
             statusBanner = "屏幕画面尚未更新，请等待新帧到达后再继续下一步。"
             return
         }
@@ -999,6 +1090,12 @@ public final class DiveSessionStore {
     }
 
     private func planAndRun(goal: String, generation: UInt64, forceApprovalForFirstAction: Bool) async {
+        // 真机前台录屏时，等待软件键盘收起与对话气泡落稳后再锁定截图，避免自录动画把本轮规划误判为换页
+        if let onBeforePlanCapture {
+            await onBeforePlanCapture()
+            guard generation == activeTurnGeneration else { return }
+        }
+
         // 锁定规划器实际读取的那一帧快照，回包后必须严格核对帧版本未漂移
         let plannedObservation = captureObservationSnapshot()
         let plannedHadLiveFrame = hasLiveScreenFrame
@@ -1010,6 +1107,7 @@ public final class DiveSessionStore {
             screenLines: activeFrameScreenText,
             screenJPEG: latestFrameJPEG,
             recentMessages: recentHistory,
+            executedActions: executedStepHistory,
             textInputStrategy: textInputStrategy,
             aiConfig: aiConfig,
             apiKey: secretStore.loadSecret(account: Self.apiKeySecretAccount),
@@ -1020,6 +1118,10 @@ public final class DiveSessionStore {
         guard generation == activeTurnGeneration else { return }
 
         lastPlanSource = output.source
+        lastModelUsed = output.modelUsed
+        lastPlanLatencyMs = output.latencyMs
+        activePlanReportedDone = output.isDone
+        onTraceEvent?("PLAN source=\(output.source.rawValue) model=\(output.modelUsed ?? "-") latencyMs=\(output.latencyMs ?? 0) done=\(output.isDone) steps=\(output.steps.count) firstAction=\(output.steps.first?.action?.summary ?? "none") reply=\(output.reply.prefix(80))")
         if let notice = output.fallbackNotice {
             statusBanner = notice
         }
@@ -1029,7 +1131,32 @@ public final class DiveSessionStore {
         // 硬件模式时序保护：规划期间换页或停止共享，立刻作废旧帧规划，绝不下发旧坐标
         if mode == .hardware {
             let currentObs = captureObservationSnapshot()
-            if plannedHadLiveFrame && (!hasLiveScreenFrame || currentObs != plannedObservation) {
+            let firstActionStep = plan.steps.first { $0.action != nil }
+            let hasHardwareAction = (firstActionStep != nil)
+            let frameDrifted: Bool = {
+                guard hasHardwareAction, plannedHadLiveFrame else { return false }
+                guard hasLiveScreenFrame else { return true }
+                if currentObs.isSameScreenFrame(as: plannedObservation) { return false }
+                if autoContinueHardwareLoop && currentObs.shareEpoch == plannedObservation.shareEpoch {
+                    if let action = firstActionStep?.action, Self.isCoordinateIndependentAction(action) {
+                        return false
+                    }
+                    if currentObs.isCompatibleSamePage(as: plannedObservation, targetLabel: firstActionStep?.targetLabel) {
+                        return false
+                    }
+                }
+                return true
+            }()
+
+            if frameDrifted {
+                // 自动多步循环中若规划期间发生真实换页（如开屏广告刚结束），直接基于最新画面重新观测规划
+                if autoContinueHardwareLoop && hasLiveScreenFrame && consecutiveStaleReplans < 3 && autoHardwareStepCount < maxAutoHardwareSteps {
+                    consecutiveStaleReplans += 1
+                    onTraceEvent?("PLAN real-page-change replan #\(consecutiveStaleReplans)")
+                    isPlanning = true
+                    await planAndRun(goal: goal, generation: generation, forceApprovalForFirstAction: forceApprovalForFirstAction)
+                    return
+                }
                 var stalePlan = plan
                 for i in stalePlan.steps.indices {
                     stalePlan.steps[i].state = .cancelled
@@ -1046,6 +1173,7 @@ public final class DiveSessionStore {
                 syncLiveActivity()
                 return
             }
+            consecutiveStaleReplans = 0
         }
 
         activePlanObservation = plannedHadLiveFrame ? plannedObservation : nil
@@ -1099,7 +1227,7 @@ public final class DiveSessionStore {
                 }()
 
                 if let expected = expectedObservation,
-                   (currentObs != expected || !labelStillPresent) {
+                   (!currentObs.isSameScreenFrame(as: expected) || !labelStillPresent) {
                     plan.steps[idx].state = .cancelled
                     plan.isFinished = true
                     activePlan = plan
@@ -1229,6 +1357,38 @@ public final class DiveSessionStore {
         }
 
         guard generation == activeTurnGeneration else { return }
+
+        // 自动多步跨 App 循环：在硬件模式、模型尚未标记 done 且仍在看屏时，自动等待新帧后基于最新屏幕继续下一步
+        if mode == .hardware,
+           autoContinueHardwareLoop,
+           !activePlanReportedDone,
+           lastPlanSource == .remoteLLM,
+           hasLiveScreenFrame,
+           !hardwareEmergencyStopped,
+           autoHardwareStepCount < maxAutoHardwareSteps {
+            let executedInThisPlan = activePlanHasExecutedHardwareAction
+            if executedInThisPlan {
+                consecutiveWaitCycles = 0
+                await waitForFreshObservationAndContinue(
+                    generation: generation,
+                    afterObservation: lastHardwareExecutedObservation
+                )
+                return
+            } else if consecutiveWaitCycles < 3 {
+                consecutiveWaitCycles += 1
+                onTraceEvent?("LOOP wait-cycle #\(consecutiveWaitCycles) for loading screen")
+                try? await Task.sleep(for: .milliseconds(900))
+                guard generation == activeTurnGeneration,
+                      mode == .hardware,
+                      hasLiveScreenFrame,
+                      !hardwareEmergencyStopped else { return }
+                isPlanning = true
+                let goalToContinue = activeGoalText.isEmpty ? (activePlan?.title ?? "继续当前任务") : activeGoalText
+                await planAndRun(goal: goalToContinue, generation: generation, forceApprovalForFirstAction: false)
+                return
+            }
+        }
+
         if var finished = activePlan {
             finished.isFinished = true
             activePlan = finished
@@ -1249,10 +1409,59 @@ public final class DiveSessionStore {
             }
             pendingPlanReply = nil
             messages.append(ChatEntry(role: .assistant, text: replyText))
+            onTraceEvent?("DONE stepsExecuted=\(autoHardwareStepCount) reply=\(replyText.prefix(120))")
         }
         isExecuting = false
         pausedStepIndex = nil
         syncLiveActivity()
+    }
+
+    private func waitForFreshObservationAndContinue(
+        generation: UInt64,
+        afterObservation: ScreenObservationSnapshot?
+    ) async {
+        awaitingFreshObservation = true
+        let deadline = Date().addingTimeInterval(2.2)
+        var sawFreshFrame = false
+        while Date() < deadline {
+            guard generation == activeTurnGeneration,
+                  mode == .hardware,
+                  hasLiveScreenFrame,
+                  !hardwareEmergencyStopped else {
+                awaitingFreshObservation = false
+                isExecuting = false
+                return
+            }
+            if let prev = afterObservation,
+               !captureObservationSnapshot().isSameScreenFrame(as: prev) {
+                sawFreshFrame = true
+                break
+            }
+            try? await Task.sleep(for: .milliseconds(80))
+        }
+        // 新帧到达后再留短暂窗口让动画落稳并等待端侧 OCR（若已超时则直接用最新截图继续，DeepSeek Flash 支持原图视觉）
+        if sawFreshFrame {
+            try? await Task.sleep(for: .milliseconds(420))
+            let ocrDeadline = Date().addingTimeInterval(0.35)
+            while activeFrameScreenText.isEmpty && Date() < ocrDeadline {
+                try? await Task.sleep(for: .milliseconds(50))
+            }
+        }
+        guard generation == activeTurnGeneration,
+              mode == .hardware,
+              hasLiveScreenFrame,
+              !hardwareEmergencyStopped else {
+            awaitingFreshObservation = false
+            isExecuting = false
+            return
+        }
+        awaitingFreshObservation = false
+        activePlanObservation = nil
+        activePlanHasExecutedHardwareAction = false
+        isPlanning = true
+        onTraceEvent?("LOOP next-step freshFrame=\(sawFreshFrame) ocrLines=\(activeFrameScreenText.count) stepCount=\(autoHardwareStepCount)")
+        let goalToContinue = activeGoalText.isEmpty ? (activePlan?.title ?? "继续当前任务") : activeGoalText
+        await planAndRun(goal: goalToContinue, generation: generation, forceApprovalForFirstAction: false)
     }
 
     private func performStep(at index: Int, bypassSafety: Bool, generation: UInt64) async -> Bool {
@@ -1290,6 +1499,10 @@ public final class DiveSessionStore {
         // 硬件模式单步观测边界：每一份由单帧规划出的计划最多只允许下发 1 次物理动作；
         // 即使第 1 步等回执期间已经到了新画面，第 2 步也属于旧规划坐标，必须停止并基于新画面重新规划。
         if mode == .hardware, step.action != nil, activePlanHasExecutedHardwareAction {
+            if autoContinueHardwareLoop, !activePlanReportedDone, autoHardwareStepCount < maxAutoHardwareSteps {
+                // 自动循环模式直接回到外层等待新帧并重新观测规划
+                return true
+            }
             freshPlan.steps[index].state = .pending
             freshPlan.steps[index].detail = "等待基于最新屏幕画面重新规划后再执行：\(step.detail)"
             activePlan = freshPlan
@@ -1303,7 +1516,12 @@ public final class DiveSessionStore {
 
         let hasFrameForStep: Bool = (mode == .demo) ? true : hasLiveScreenFrame
         let dispatchBlockReason: String? = (mode == .hardware && step.action != nil)
-            ? validateHardwareDispatch(generation: generation, expectedObservation: activePlanObservation)
+            ? validateHardwareDispatch(
+                generation: generation,
+                expectedObservation: activePlanObservation,
+                action: step.action,
+                targetLabel: step.targetLabel
+            )
             : nil
 
         let hwReady = rawHardwareReady && (dispatchBlockReason == nil)
@@ -1337,6 +1555,7 @@ public final class DiveSessionStore {
             pendingApprovalObservation = activePlanObservation ?? captureObservationSnapshot()
             pausedStepIndex = index
             statusBanner = "高危操作已暂停：\(approval.category.title)"
+            onTraceEvent?("APPROVAL paused category=\(approval.category.rawValue) summary=\(approval.actionSummary)")
             if mode == .demo {
                 if case let .tap(x, y, _) = action {
                     demoCanvas.lastTapPoint = ScreenNormPoint(x: x, y: y)
@@ -1357,7 +1576,13 @@ public final class DiveSessionStore {
 
         if capabilities.allowsInput, let action = step.action {
             // 下发前最后一道同步门禁：无任何 await 间隔，保证不会向物理硬件发送过期/无帧动作
-            if mode == .hardware, let finalReason = validateHardwareDispatch(generation: generation, expectedObservation: activePlanObservation) {
+            if mode == .hardware,
+               let finalReason = validateHardwareDispatch(
+                generation: generation,
+                expectedObservation: activePlanObservation,
+                action: action,
+                targetLabel: step.targetLabel
+               ) {
                 freshPlan.steps[index].state = .cancelled
                 freshPlan.isFinished = true
                 activePlan = freshPlan
@@ -1375,9 +1600,37 @@ public final class DiveSessionStore {
             }
             let runner: any HardwareActuator = mode == .hardware ? actuator : mockActuator
             do {
-                let receipt = try await runner.execute(action)
+                let receipt = try await dispatchAction(action, runner: runner)
                 guard generation == activeTurnGeneration, var postPlan = activePlan, index < postPlan.steps.count else {
                     return false
+                }
+                if mode == .hardware {
+                    autoHardwareStepCount += 1
+                    let actionSummary = action.summary
+                    if actionSummary == lastExecutedActionSummary {
+                        consecutiveSameActionCount += 1
+                    } else {
+                        lastExecutedActionSummary = actionSummary
+                        consecutiveSameActionCount = 1
+                    }
+                    let histEntry = "\(step.title)：\(actionSummary)（\(receipt.latencyMs)ms）"
+                    executedStepHistory.append(histEntry)
+                    onTraceEvent?("EXEC #\(autoHardwareStepCount) \(histEntry)")
+                    if autoContinueHardwareLoop && consecutiveSameActionCount == 2 {
+                        executedStepHistory.append("⚠️ 警告：动作「\(actionSummary)」已连续重复 2 次且未达成跳转，禁止再重复此动作，请立刻改换其他策略（如先执行 home 回主屏幕再下滑搜索）！")
+                    }
+                    if autoContinueHardwareLoop && consecutiveSameActionCount >= 4 {
+                        postPlan.steps[index].state = .done
+                        postPlan.isFinished = true
+                        activePlan = postPlan
+                        isExecuting = false
+                        let msg = "动作「\(actionSummary)」连续重复 4 次仍未推进画面，已自动暂停防卡死。"
+                        statusBanner = msg
+                        messages.append(ChatEntry(role: .system, text: msg))
+                        onTraceEvent?("ABORT repeated-action x4: \(actionSummary)")
+                        syncLiveActivity()
+                        return false
+                    }
                 }
                 postPlan.steps[index].latencyMs = receipt.latencyMs
                 postPlan.steps[index].detail = "\(step.detail) · \(receipt.channel) \(receipt.latencyMs)ms"
@@ -1424,6 +1677,7 @@ public final class DiveSessionStore {
             } catch {
                 guard generation == activeTurnGeneration else { return false }
                 let isHardwareStopped = (error as? HardwareActuatorError) == .emergencyStopped
+                onTraceEvent?("EXEC ERROR \(error.localizedDescription)")
                 await stopCurrentSession(
                     reason: "执行中断：\(error.localizedDescription)",
                     sendToActuator: !isHardwareStopped,
@@ -1440,7 +1694,12 @@ public final class DiveSessionStore {
             } else if mode == .hardware && !planAllowsHardware {
                 prefix = "离线模式已降级指引："
             } else if mode == .hardware && !hwReady {
-                prefix = "硬件未就绪，已降级指引："
+                if hardwareStatus.isConnected && !hardwareEmergencyStopped && !calibration.passed {
+                    prefix = "硬件尚未校准，已降级指引（请先在「伴侣」页点击靶心校准）："
+                    statusBanner = "StopWatch 已连接但尚未完成当前方向校准，请先在「伴侣」页点击一次靶心校准。"
+                } else {
+                    prefix = "硬件未就绪，已降级指引："
+                }
             } else {
                 prefix = "副驾指引："
             }
@@ -1450,6 +1709,71 @@ public final class DiveSessionStore {
             syncLiveActivity()
             return true
         }
+    }
+
+    /// 在硬件模式下处理返回主屏与中英文输入：
+    /// - 全面屏 iPhone 开启 `useSwipeGestureForHome` 时，将 `.home` 自动翻译为底部边缘上滑手势（实测 100% 稳定退出当前 App 回主屏）；
+    /// - 含中文/非 ASCII 字符或显式选择剪贴板策略时，优先写入系统剪贴板并经 StopWatch 发送 Cmd+V 粘贴（若尾随 `\n` 再发回车）；
+    /// - 若后台剪贴板不可写则自动将中文转为无声调 ASCII 拼音并附带空格提交首位中文候选词经 BLE HID 0x07 键盘直打兜底。
+    private func dispatchAction(_ action: HardwareAction, runner: any HardwareActuator) async throws -> ActionReceipt {
+        guard mode == .hardware else {
+            return try await runner.execute(action)
+        }
+        if case .home = action, useSwipeGestureForHome {
+            return try await runner.execute(
+                .swipe(fromX: 0.50, fromY: 0.995, toX: 0.50, toY: 0.45, durationMs: 260)
+            )
+        }
+        guard case let .typeText(rawText, strategy) = action else {
+            return try await runner.execute(action)
+        }
+
+        let shouldSubmit = rawText.hasSuffix("\n")
+        let bodyText = shouldSubmit ? String(rawText.dropLast()) : rawText
+        let hasNonASCII = bodyText.unicodeScalars.contains { !$0.isASCII }
+
+        if hasNonASCII || strategy == .pasteboard {
+            if let preparePasteboard = onPreparePasteboardText, !bodyText.isEmpty, preparePasteboard(bodyText) {
+                try? await Task.sleep(for: .milliseconds(45))
+                let pasteReceipt = try await runner.execute(.hotkey(keys: ["cmd", "v"]))
+                if shouldSubmit {
+                    try? await Task.sleep(for: .milliseconds(320))
+                    _ = try? await runner.execute(.hotkey(keys: ["enter"]))
+                }
+                return pasteReceipt
+            }
+            if hasNonASCII {
+                let asciiFallback = Self.transliterateToASCIIPinyin(bodyText)
+                if !asciiFallback.isEmpty {
+                    let typedReceipt = try await runner.execute(.typeText(text: asciiFallback + " ", strategy: .hidUnicode))
+                    if shouldSubmit {
+                        try? await Task.sleep(for: .milliseconds(320))
+                        _ = try? await runner.execute(.hotkey(keys: ["enter"]))
+                    }
+                    return typedReceipt
+                }
+            }
+        }
+        if shouldSubmit && !bodyText.isEmpty {
+            let typedReceipt = try await runner.execute(.typeText(text: bodyText, strategy: strategy))
+            try? await Task.sleep(for: .milliseconds(320))
+            _ = try? await runner.execute(.hotkey(keys: ["enter"]))
+            return typedReceipt
+        }
+        return try await runner.execute(action)
+    }
+
+    public static func transliterateToASCIIPinyin(_ text: String) -> String {
+        let mutable = NSMutableString(string: text) as CFMutableString
+        CFStringTransform(mutable, nil, kCFStringTransformToLatin, false)
+        CFStringTransform(mutable, nil, kCFStringTransformStripDiacritics, false)
+        let latin = mutable as String
+        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: " -_.,?!"))
+        let cleaned = latin.unicodeScalars.filter { $0.isASCII && allowed.contains($0) }
+        return String(String.UnicodeScalarView(cleaned))
+            .components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty }
+            .joined()
     }
 
     private func recordDemoCanvasAction(_ action: HardwareAction, step: PlanStep, latencyMs: Int) {

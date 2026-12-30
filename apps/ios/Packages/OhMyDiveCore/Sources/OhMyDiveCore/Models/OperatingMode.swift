@@ -113,21 +113,46 @@ public struct CloudConfig: Codable, Equatable, Sendable {
 
 /// 端侧直连大模型配置（API Key 单独存在 Keychain，绝不随普通设置明文落盘）。
 public struct AIConfig: Codable, Equatable, Sendable {
+    public static let defaultBaseURL = "https://api.deepseek.com/v1"
+    public static let defaultModel = "deepseek-flash"
+
     public var baseURL: String
     public var model: String
     public var sendScreenImage: Bool
     public var enabled: Bool
 
     public init(
-        baseURL: String = "https://api.deepseek.com/v1",
-        model: String = "deepseek-chat",
-        sendScreenImage: Bool = false,
+        baseURL: String = AIConfig.defaultBaseURL,
+        model: String = AIConfig.defaultModel,
+        sendScreenImage: Bool = true,
         enabled: Bool = true
     ) {
         self.baseURL = baseURL
         self.model = model
         self.sendScreenImage = sendScreenImage
         self.enabled = enabled
+    }
+
+    public var isDeepSeekEndpoint: Bool {
+        let trimmed = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let host = URL(string: trimmed)?.host?.lowercased() {
+            return host == "deepseek.com" || host.hasSuffix(".deepseek.com")
+        }
+        return trimmed.lowercased().contains("deepseek.com")
+    }
+
+    public var isDeepSeekFlashModel: Bool {
+        let normalized = model.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return normalized == "deepseek-flash" || (normalized.contains("deepseek") && normalized.contains("flash"))
+    }
+
+    /// DeepSeek Flash (V4.1-Flash) 默认开启高强度思考模式，实时移动端操作需显式关闭思考以降低延迟并避免占用 max_tokens。
+    public var shouldDisableDeepSeekThinking: Bool {
+        isDeepSeekFlashModel
+    }
+
+    public var supportsJSONObjectFormat: Bool {
+        isDeepSeekEndpoint || isDeepSeekFlashModel
     }
 
     public var chatCompletionsURL: URL? {

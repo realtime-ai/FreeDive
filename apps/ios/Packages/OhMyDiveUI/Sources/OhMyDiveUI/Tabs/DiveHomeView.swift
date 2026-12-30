@@ -31,6 +31,31 @@ public struct DiveHomeView<ScreenShareAccessory: View>: View {
                 VStack(alignment: .leading, spacing: 14) {
                     liveStageCard
 
+                    if store.mode == .hardware, store.hardwareStatus.isConnected, !store.calibration.passed {
+                        HStack(spacing: 10) {
+                            Image(systemName: "scope")
+                                .foregroundStyle(DiveTheme.amberWarn)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("StopWatch 已连接 · 待靶心校准")
+                                    .font(.system(size: 12, weight: .bold))
+                                Text("点一次校准即可开启全自动跨 App 物理点击")
+                                    .font(.system(size: 10.5))
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Button("一键校准") {
+                                Task { await store.runCalibrationTap() }
+                            }
+                            .font(.system(size: 11.5, weight: .bold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 6)
+                            .background(DiveTheme.accentGradient, in: Capsule())
+                            .buttonStyle(TactileScaleButtonStyle())
+                        }
+                        .diveCard(cornerRadius: 16, padding: 12)
+                    }
+
                     if let approval = store.pendingApproval {
                         ApprovalBannerCard(approval: approval) { decision in
                             Task { await store.resolveApproval(decision) }
@@ -321,9 +346,10 @@ public struct DiveHomeView<ScreenShareAccessory: View>: View {
         VStack(alignment: .leading, spacing: 12) {
             if store.isPlanning {
                 HStack(spacing: 8) {
-                    ProgressView()
-                        .controlSize(.small)
-                    Text("正在结合屏幕内容规划步骤…")
+                    Image(systemName: "sparkles")
+                        .font(.system(size: 13, weight: .bold))
+                        .foregroundStyle(DiveTheme.luminousCyan)
+                    Text("正在用 \(store.hasAPIKey && store.aiConfig.enabled ? store.aiConfig.model : "端侧模型") 分析屏幕并规划步骤…")
                         .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(DiveTheme.luminousCyan)
                 }

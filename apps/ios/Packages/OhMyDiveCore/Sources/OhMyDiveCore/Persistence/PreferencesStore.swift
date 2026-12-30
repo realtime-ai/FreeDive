@@ -134,6 +134,9 @@ public final class InMemorySecretStore: SecretStoring, @unchecked Sendable {
 
 /// 需要跨重启持久化的非敏感应用配置快照。
 public struct PersistedAppPreferences: Codable, Equatable, Sendable {
+    public static let currentSchemaVersion = 2
+
+    public var schemaVersion: Int
     public var hasAcceptedScreenPrivacyConsent: Bool
     public var cloudConfig: CloudConfig
     public var aiConfig: AIConfig
@@ -144,6 +147,7 @@ public struct PersistedAppPreferences: Codable, Equatable, Sendable {
     public var customSkills: [SkillItem]
 
     public init(
+        schemaVersion: Int = PersistedAppPreferences.currentSchemaVersion,
         hasAcceptedScreenPrivacyConsent: Bool = false,
         cloudConfig: CloudConfig = CloudConfig(),
         aiConfig: AIConfig = AIConfig(),
@@ -153,6 +157,7 @@ public struct PersistedAppPreferences: Codable, Equatable, Sendable {
         darkThemePreferred: Bool = true,
         customSkills: [SkillItem] = []
     ) {
+        self.schemaVersion = schemaVersion
         self.hasAcceptedScreenPrivacyConsent = hasAcceptedScreenPrivacyConsent
         self.cloudConfig = cloudConfig
         self.aiConfig = aiConfig
@@ -161,6 +166,31 @@ public struct PersistedAppPreferences: Codable, Equatable, Sendable {
         self.touchMode = touchMode
         self.darkThemePreferred = darkThemePreferred
         self.customSkills = customSkills
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case schemaVersion
+        case hasAcceptedScreenPrivacyConsent
+        case cloudConfig
+        case aiConfig
+        case safetyLevel
+        case textInputStrategy
+        case touchMode
+        case darkThemePreferred
+        case customSkills
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.schemaVersion = try c.decodeIfPresent(Int.self, forKey: .schemaVersion) ?? 1
+        self.hasAcceptedScreenPrivacyConsent = try c.decodeIfPresent(Bool.self, forKey: .hasAcceptedScreenPrivacyConsent) ?? false
+        self.cloudConfig = try c.decodeIfPresent(CloudConfig.self, forKey: .cloudConfig) ?? CloudConfig()
+        self.aiConfig = try c.decodeIfPresent(AIConfig.self, forKey: .aiConfig) ?? AIConfig()
+        self.safetyLevel = try c.decodeIfPresent(SafetyLevel.self, forKey: .safetyLevel) ?? .highRiskOnly
+        self.textInputStrategy = try c.decodeIfPresent(TextInputStrategy.self, forKey: .textInputStrategy) ?? .hidUnicode
+        self.touchMode = try c.decodeIfPresent(HIDTouchMode.self, forKey: .touchMode) ?? .digitizer0x0D
+        self.darkThemePreferred = try c.decodeIfPresent(Bool.self, forKey: .darkThemePreferred) ?? true
+        self.customSkills = try c.decodeIfPresent([SkillItem].self, forKey: .customSkills) ?? []
     }
 }
 

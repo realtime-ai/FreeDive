@@ -37,8 +37,28 @@ struct OhMyDiveMobileApp: App {
         session.onRequestVoiceStop = {
             voice.stopListening()
         }
+        session.autoContinueHardwareLoop = true
+        session.useSwipeGestureForHome = true
         session.onLiveActivitySync = { snapshot in
             liveActivity.sync(snapshot: snapshot)
+        }
+        session.onPreparePasteboardText = { text in
+            UIPasteboard.general.string = text
+            return UIPasteboard.general.string == text
+        }
+        session.onTraceEvent = { line in
+            Self.appendSessionTrace(line)
+        }
+        session.onBeforePlanCapture = { [weak session] in
+            guard let session,
+                  session.screenMetrics.isBroadcasting,
+                  session.autoHardwareStepCount == 0,
+                  UIApplication.shared.applicationState == .active else {
+                return
+            }
+            // 收起软件键盘并留出短暂窗口等待前台气泡与系统截帧同步落稳，避免自录动画触发误判换页
+            UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+            try? await Task.sleep(for: .milliseconds(580))
         }
 
         _store = State(initialValue: session)
@@ -90,6 +110,27 @@ struct OhMyDiveMobileApp: App {
         case .landscapeLeft: return .landscapeLeft
         case .landscapeRight: return .landscapeRight
         default: return nil
+        }
+    }
+
+    private static func appendSessionTrace(_ line: String) {
+        guard let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else { return }
+        let fileURL = caches.appendingPathComponent("session_trace.log")
+        let stamp = ISO8601DateFormatter().string(from: Date())
+        let entry = "[\(stamp)] \(line)\n"
+        guard let data = entry.data(using: .utf8) else { return }
+        if let attrs = try? FileManager.default.attributesOfItem(atPath: fileURL.path),
+           let size = attrs[.size] as? NSNumber,
+           size.intValue > 256 * 1024 {
+            try? FileManager.default.removeItem(at: fileURL)
+        }
+        if FileManager.default.fileExists(atPath: fileURL.path),
+           let handle = try? FileHandle(forWritingTo: fileURL) {
+            defer { try? handle.close() }
+            _ = try? handle.seekToEnd()
+            try? handle.write(contentsOf: data)
+        } else {
+            try? data.write(to: fileURL, options: .atomic)
         }
     }
 }

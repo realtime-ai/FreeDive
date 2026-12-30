@@ -109,6 +109,7 @@ public struct SkillsView: View {
                         .font(.system(size: 12, weight: .bold))
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 8)
+                        .contentShape(Capsule())
                         .foregroundStyle(active ? .white : .secondary)
                         .background {
                             if active {
