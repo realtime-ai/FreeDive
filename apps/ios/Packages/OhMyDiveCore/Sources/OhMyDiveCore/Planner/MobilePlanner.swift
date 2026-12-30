@@ -56,6 +56,11 @@ public struct MobilePlanOutput: Equatable, Sendable {
     public let modelUsed: String?
     public let latencyMs: Int?
     public let isDone: Bool
+    public let promptTokens: Int?
+    public let completionTokens: Int?
+    public let ttfaMs: Int?
+    public let cachedPromptTokens: Int?
+    public let rawAssistantText: String?
 
     public init(
         planTitle: String,
@@ -65,7 +70,12 @@ public struct MobilePlanOutput: Equatable, Sendable {
         fallbackNotice: String? = nil,
         modelUsed: String? = nil,
         latencyMs: Int? = nil,
-        isDone: Bool = false
+        isDone: Bool = false,
+        promptTokens: Int? = nil,
+        completionTokens: Int? = nil,
+        ttfaMs: Int? = nil,
+        cachedPromptTokens: Int? = nil,
+        rawAssistantText: String? = nil
     ) {
         self.planTitle = planTitle
         self.reply = reply
@@ -75,28 +85,75 @@ public struct MobilePlanOutput: Equatable, Sendable {
         self.modelUsed = modelUsed
         self.latencyMs = latencyMs
         self.isDone = isDone
+        self.promptTokens = promptTokens
+        self.completionTokens = completionTokens
+        self.ttfaMs = ttfaMs
+        self.cachedPromptTokens = cachedPromptTokens
+        self.rawAssistantText = rawAssistantText
     }
 }
 
 public protocol MobilePlanning: Sendable {
     func plan(_ input: MobilePlanInput) async -> MobilePlanOutput
+    func planFastStreamed(_ input: MobilePlanInput, thread: MobileContextThread) async -> MobilePlanOutput
     func testConnection(config: AIConfig, apiKey: String) async throws -> String
+    func prewarm(config: AIConfig, force: Bool) async
+    func cancelInFlight(reason: String)
+    func setNetworkMetricsHandler(_ handler: (@Sendable (NetworkTransactionMetrics) -> Void)?)
 }
 
-/// HTTP 传输抽象（默认使用 URLSession.shared，单测可注入 Mock 验证真实请求报文与 JSON 解析）。
+public extension MobilePlanning {
+    func planFastStreamed(_ input: MobilePlanInput, thread: MobileContextThread) async -> MobilePlanOutput {
+        _ = thread
+        return await plan(input)
+    }
+    func prewarm(config: AIConfig, force: Bool = false) async {
+        _ = (config, force)
+    }
+    func cancelInFlight(reason: String) {
+        _ = reason
+    }
+    func setNetworkMetricsHandler(_ handler: (@Sendable (NetworkTransactionMetrics) -> Void)?) {
+        _ = handler
+    }
+}
+
+/// HTTP 传输抽象（默认使用对齐 Mac 端的 `MobilePlannerTransport`，单测可注入 Mock 验证真实请求报文与 SSE/JSON 解析）。
 public protocol HTTPTransport: Sendable {
     func data(for request: URLRequest) async throws -> (Data, URLResponse)
+    func streamLines(for request: URLRequest) async throws -> (AsyncThrowingStream<String, Error>, HTTPURLResponse)
+}
+
+public extension HTTPTransport {
+    func streamLines(for request: URLRequest) async throws -> (AsyncThrowingStream<String, Error>, HTTPURLResponse) {
+        let (data, response) = try await data(for: request)
+        guard let httpResp = response as? HTTPURLResponse else {
+            throw PlannerConnectionError.malformedResponse
+        }
+        let text = String(decoding: data, as: UTF8.self)
+        let stream = AsyncThrowingStream<String, Error> { continuation in
+            for line in text.components(separatedBy: .newlines) {
+                continuation.yield(line)
+            }
+            continuation.finish()
+        }
+        return (stream, httpResp)
+    }
 }
 
 public struct URLSessionHTTPTransport: HTTPTransport {
-    private let session: URLSession
+    private let transport: MobilePlannerTransport
 
-    public init(session: URLSession = .shared) {
-        self.session = session
+    public init(transport: MobilePlannerTransport = .shared) {
+        self.transport = transport
     }
 
     public func data(for request: URLRequest) async throws -> (Data, URLResponse) {
-        try await session.data(for: request)
+        try await transport.data(for: request)
+    }
+
+    public func streamLines(for request: URLRequest) async throws -> (AsyncThrowingStream<String, Error>, HTTPURLResponse) {
+        try await transport.streamLines(for: request)
     }
 }
 
@@ -129,9 +186,30 @@ public struct HybridMobilePlanner: MobilePlanning {
     private static let logger = Logger(subsystem: "cc.dot.ohmydive.app", category: "AIPlanner")
     #endif
     private let http: any HTTPTransport
+    private let managedTransport: MobilePlannerTransport?
 
-    public init(http: any HTTPTransport = URLSessionHTTPTransport()) {
+    public init(http: any HTTPTransport = MobilePlannerTransport.shared) {
         self.http = http
+        self.managedTransport = http as? MobilePlannerTransport
+    }
+
+    public func setNetworkMetricsHandler(_ handler: (@Sendable (NetworkTransactionMetrics) -> Void)?) {
+        managedTransport?.setMetricsHandler(handler)
+    }
+
+    public func cancelInFlight(reason: String) {
+        managedTransport?.cancelInFlight(reason: reason)
+    }
+
+    public func prewarm(config: AIConfig, force: Bool = false) async {
+        guard config.enabled, let endpoint = config.chatCompletionsURL else { return }
+        if let managedTransport {
+            managedTransport.warmupConnections(to: endpoint, force: force)
+            return
+        }
+        var req = URLRequest(url: endpoint, timeoutInterval: 4)
+        req.httpMethod = "HEAD"
+        _ = try? await http.data(for: req)
     }
 
     public func plan(_ input: MobilePlanInput) async -> MobilePlanOutput {
@@ -154,6 +232,152 @@ public struct HybridMobilePlanner: MobilePlanning {
             }
         }
         return LocalRuleMobilePlanner.plan(input)
+    }
+
+    /// 跨 App 硬件高速循环专用：对齐 Mac 端 `PhonePrompt` 纯文本 2 行流式动作协议（无 JSON / 无 `response_format`）+ SSE 流式读取 + 多轮 KV-Cache 前缀复用。
+    public func planFastStreamed(_ input: MobilePlanInput, thread: MobileContextThread) async -> MobilePlanOutput {
+        let trimmedKey = input.apiKey?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard input.aiConfig.enabled && !trimmedKey.isEmpty else {
+            return LocalRuleMobilePlanner.plan(input)
+        }
+        do {
+            return try await requestFastStreamedPlan(input, thread: thread, apiKey: trimmedKey)
+        } catch {
+            #if canImport(OSLog)
+            Self.logger.error("Streamed plan failed model=\(input.aiConfig.model, privacy: .public) err=\(error.localizedDescription, privacy: .public)")
+            #endif
+            let fallback = LocalRuleMobilePlanner.plan(input)
+            return MobilePlanOutput(
+                planTitle: fallback.planTitle,
+                reply: fallback.reply,
+                steps: fallback.steps,
+                source: fallback.source,
+                fallbackNotice: "云端 AI 请求失败（\(error.localizedDescription)），已自动切换端侧模式。"
+            )
+        }
+    }
+
+    private func requestFastStreamedPlan(
+        _ input: MobilePlanInput,
+        thread: MobileContextThread,
+        apiKey: String
+    ) async throws -> MobilePlanOutput {
+        guard let url = input.aiConfig.chatCompletionsURL else {
+            throw PlannerConnectionError.invalidEndpoint
+        }
+        let systemPrompt = MobileFastDSL.systemPrompt(mode: input.mode)
+        let messages = thread.projectedMessages(systemPrompt: systemPrompt)
+
+        // 完全对齐 Mac 端 `PhonePrompt.payload`：不传 `response_format`，输出纯文本 `think + 动作`
+        var payload: [String: Any] = [
+            "model": input.aiConfig.model,
+            "stream": true,
+            "stream_options": ["include_usage": true],
+            "temperature": 0.0,
+            "max_tokens": 180,
+            "messages": messages
+        ]
+        if input.aiConfig.shouldDisableDeepSeekThinking {
+            payload["thinking"] = ["type": "disabled"]
+        }
+
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 22
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+        req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+        // 使用 .sortedKeys 确保多轮前缀序列化字节稳定，最大化 DeepSeek KV-Cache 命中率
+        req.httpBody = try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys, .withoutEscapingSlashes])
+
+        let startedAt = Date()
+        let (lines, httpResp) = try await http.streamLines(for: req)
+        guard (200..<300).contains(httpResp.statusCode) else {
+            var errBody = ""
+            for try await line in lines {
+                errBody += line
+                if errBody.count >= 160 { break }
+            }
+            throw PlannerConnectionError.httpError(statusCode: httpResp.statusCode, snippet: String(errBody.prefix(120)))
+        }
+
+        var accumulated = ""
+        var lineBuffer = ""
+        var streamBuilder = MobileFastDSL.StreamBuilder()
+        var responseModel: String?
+        var promptTokens: Int?
+        var completionTokens: Int?
+        var cachedTokens: Int?
+        var firstActionMs: Int?
+        var sawSSEPrefix = false
+        var rawFallbackLines: [String] = []
+
+        for try await rawLine in lines {
+            try Task.checkCancellation()
+            let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.hasPrefix("data:") {
+                sawSSEPrefix = true
+                switch MobileSSEEvent.parse(trimmed) {
+                case let .delta(chunk, model):
+                    if let model, responseModel == nil { responseModel = model }
+                    accumulated.append(chunk)
+                    lineBuffer.append(chunk)
+                    while let nl = lineBuffer.firstIndex(of: "\n") {
+                        let completeLine = String(lineBuffer[..<nl])
+                        lineBuffer.removeSubrange(...nl)
+                        if case .action = streamBuilder.push(line: completeLine), firstActionMs == nil {
+                            firstActionMs = max(1, Int(Date().timeIntervalSince(startedAt) * 1000))
+                        }
+                    }
+                    if firstActionMs == nil {
+                        var probe = streamBuilder
+                        if case .action = probe.push(line: lineBuffer) {
+                            firstActionMs = max(1, Int(Date().timeIntervalSince(startedAt) * 1000))
+                        }
+                    }
+                case let .usage(pt, ct, cacheHit):
+                    promptTokens = pt
+                    completionTokens = ct
+                    cachedTokens = cacheHit
+                case .done:
+                    break
+                case .ignore:
+                    break
+                }
+            } else if !trimmed.isEmpty {
+                rawFallbackLines.append(trimmed)
+            }
+        }
+
+        let totalMs = max(1, Int(Date().timeIntervalSince(startedAt) * 1000))
+        if !sawSSEPrefix && accumulated.isEmpty && !rawFallbackLines.isEmpty {
+            // 若服务端或代理忽略 stream:true 返回整包 JSON，平滑兜底
+            let rawData = Data(rawFallbackLines.joined(separator: "\n").utf8)
+            let completion = try Self.extractChatCompletion(from: rawData)
+            accumulated = completion.content
+            responseModel = completion.model
+            promptTokens = completion.promptTokens
+            completionTokens = completion.completionTokens
+            cachedTokens = completion.cachedPromptTokens
+        }
+
+        let actualModel = responseModel ?? input.aiConfig.model
+        let parsed = try MobileFastDSL.parse(
+            accumulated,
+            mode: input.mode,
+            screenLines: input.screenLines,
+            textInputStrategy: input.textInputStrategy,
+            modelUsed: actualModel,
+            latencyMs: totalMs,
+            ttfaMs: firstActionMs ?? totalMs,
+            promptTokens: promptTokens,
+            completionTokens: completionTokens,
+            cachedPromptTokens: cachedTokens
+        )
+        #if canImport(OSLog)
+        Self.logger.notice("planFastStreamed OK model=\(actualModel, privacy: .public) ttfaMs=\(parsed.ttfaMs ?? totalMs, privacy: .public) totalMs=\(totalMs, privacy: .public) tok=\(promptTokens ?? 0, privacy: .public)/\(completionTokens ?? 0, privacy: .public) cacheHit=\(cachedTokens ?? 0, privacy: .public)")
+        #endif
+        return parsed
     }
 
     public func testConnection(config: AIConfig, apiKey: String) async throws -> String {
@@ -208,60 +432,29 @@ public struct HybridMobilePlanner: MobilePlanning {
         }
 
         let systemPrompt = """
-        你是 OhMyDive iPhone 实时看屏与安全操作助手。请用浅显易懂的中文回答，严格输出一个合法的 JSON 对象（不要加多余解释或代码块），字段如下：
-        {
-          "title": "简短任务标题(<=16字)",
-          "done": false,
-          "reply": "给用户看的一两句清晰结论或当前步骤说明",
-          "steps": [
-            {
-              "title": "下一步标题",
-              "detail": "简短说明（非付款操作不要在说明里带¥或支付字样）",
-              "target_app": "目标 App 名",
-              "target_label": "目标按钮或文字(可选)",
-              "action": null 或以下之一:
-                {"type":"tap","x":0..1000,"y":0..1000,"label":"按钮名"}
-                {"type":"swipe","from_x":0..1000,"from_y":0..1000,"to_x":0..1000,"to_y":0..1000}
-                {"type":"scroll","direction":"up"|"down"|"left"|"right","x":0..1000,"y":0..1000}
-                {"type":"type","text":"要输入的文字","submit":false}
-                {"type":"hotkey","keys":["cmd","space"]}
-                {"type":"home"}
-                {"type":"wait","ms":900}
-            }
-          ]
-        }
+        你是 OhMyDive iPhone 高速看屏执行助手。严格只输出单个合法 JSON 对象：
+        {"title":"<=10字","done":false,"reply":"","steps":[{"title":"<=6字","detail":"","target_app":"App名","target_label":"按钮名","action":null或{"type":"tap","x":0..1000,"y":0..1000,"label":"名"}|{"type":"swipe","from_x":0..1000,"from_y":0..1000,"to_x":0..1000,"to_y":0..1000}|{"type":"scroll","direction":"up|down|left|right"}|{"type":"type","text":"文本","submit":false}|{"type":"hotkey","keys":["enter"]}|{"type":"home"}|{"type":"wait","ms":600}]}]}
         规则：
-        1. 当前模式为「\(input.mode.displayName)」。若是副驾模式（纯指引），done 设为 true 且 action 全部设为 null，只在 steps 中写清晰的人工操作指引。
-        2. 若是硬件模式（多步看屏循环）：每次只输出当前画面最关键的 **1 步**动作！坐标采用左上角 (0,0) 到右下角 (1000,1000) 千分比，结合截图视觉位置与 OCR 锚点精确定位。
-        3. iPhone 跨 App 操作技巧（务必严格遵守）：
-           - **绝对不要使用 `cmd+space` 或 `cmd+h`**（中文全面屏 iPhone 上会被输入法拦截或无效）！
-           - **打开其他 App 的标准流程**：
-             (a) 若当前不在 iPhone 主屏幕（例如还在 OhMyDive 或别的 App 里），**第一步必须发 `{"type":"home"}`（或从底部边缘上滑 `{"type":"swipe","from_x":500,"from_y":995,"to_x":500,"to_y":450}`）返回 iPhone 主屏幕**！
-             (b) 到达主屏幕后，如果画面里已经能看到目标 App 图标，直接 `tap` 该图标；如果看不到，点击主屏幕底部的「搜索」按钮（约 `x=500, y=830`）或向下滑动主屏幕中部 `{"type":"swipe","from_x":500,"from_y":350,"to_x":500,"to_y":720}` 唤起 Spotlight 搜索。
-             (c) 看到 Spotlight 搜索框后，如果里面已有旧搜索词先点击右侧「×」清除按钮，如果 Siri 建议里已经出现目标 App 图标则直接点击打开；否则输入目标 App 的英文或拼音名（如美团 `"meituan"`、大众点评 `"dianping"`、备忘录 `"Notes"`，设 `"submit":false`），下一帧看到搜索结果里的 App 图标后直接 `tap` 打开！
-           - 输入搜索词/正文前先确认输入框已获焦，未获焦时先 `tap` 输入框；若出现 iOS「允许粘贴」弹窗，立刻 `tap`「允许粘贴」；若出现拼音候选条或搜索联想词（如「复仇者联盟」），优先直接 `tap` 对应的中文下拉联想词；若出现开屏广告/定位/更新弹窗，先点「跳过」「关闭」「×」或「以后再说」。
-           - 备忘录（Notes）写文字：打开 Notes 后，如果停在旧笔记或列表页，先点右下角新建备忘录图标进入空白编辑页再输入目标内容；若输入带空格英文时被中文输入法吞空格，可观察画面后补空格或重新输入。
-           - 若页面还在加载中，返回 `{"type":"wait","ms":900}` 且 `done` 设为 `false`。
-        4. 若用户只是询问屏幕内容、总结或翻译，不要求点击操作，将 `done` 设为 `true` 且 `action` 设为 `null`。
-        5. **禁止死循环重复动作**：查看下方「本任务已执行的硬件动作」，若同一动作已执行过但画面未按预期变化，绝对不要再次重复同一个动作，立刻更换方式（例如先发 `{"type":"home"}` 返回主屏幕再下滑搜索）。一旦当前画面已经清晰呈现用户要看的结果或写好了目标文字，立刻将 `done` 设为 `true`、`action` 设为 `null`，并在 `reply` 中简短汇报你看到的实际结果！
-        6. 绝对不要生成桌面命令（shell/右键）。遇到支付、删除、密码或外发，仍如实标明 target_label，客户端安全护栏会自动拦截。
+        1. 模式=「\(input.mode.displayName)」。副驾模式 done=true 且 action=null。硬件模式每次只输出最关键的 1 步动作；为追求极致速度，done=false 时 reply 和 detail 必须留空字符串 ""！只有 done=true 时才在 reply 中用 1~2 句中文总结当前屏幕实际结果。
+        2. 坐标 0..1000（左上 0,0，右下 1000,1000），结合截图视觉与 OCR 锚点精确定位。
+        3. 跨 App 规范：禁用 cmd+space 和 cmd+h。切其他 App 时先发 {"type":"home"} 回主屏 → 点底部「搜索」(约 500,830) 或下滑主屏 → 若搜索框有旧词先点清除 ×，已有目标图标直接点，否则输英文/拼音(meituan/dianping/Notes,submit=false) 再点图标打开。出现弹窗/广告点关闭跳过，出现「允许粘贴」直接点，出现中文下拉联想词优先点联想词；Notes 在旧笔记页先点右下角新建再输入。页面加载中返回 wait 且 done=false。
+        4. 严禁重复已生效或已失败动作；非付款操作不要在字段中写¥或支付；遇到真实支付/删除/密码/外发如实标 target_label。目标达成立刻 done=true、action=null 并填写 reply。
         """
 
         let ocrSummary = ScreenOCRFormatter.formatPrompt(input.screenLines)
         let historyText = input.recentMessages.isEmpty
-            ? "（首轮对话）"
-            : input.recentMessages.suffix(4).joined(separator: "\n")
+            ? "首轮"
+            : input.recentMessages.suffix(2).joined(separator: " | ")
         let executedText = input.executedActions.isEmpty
-            ? "（本任务尚未执行任何硬件动作）"
-            : input.executedActions.suffix(12).enumerated().map { "\($0.offset + 1). \($0.element)" }.joined(separator: "\n")
+            ? "无"
+            : input.executedActions.suffix(10).enumerated().map { "\($0.offset + 1).\($0.element)" }.joined(separator: "\n")
 
         let userText = """
-        用户需求：\(input.goal)
-        近期对话：
-        \(historyText)
-        本任务已执行的硬件动作（请勿重复已生效步骤）：
+        目标：\(input.goal)
+        近期：\(historyText)
+        已执行（勿重复）：
         \(executedText)
-        当前屏幕文字识别（0..1000 网格坐标）：
+        OCR(0..1000)：
         \(ocrSummary)
         """
 
@@ -287,8 +480,8 @@ public struct HybridMobilePlanner: MobilePlanning {
 
         var payload: [String: Any] = [
             "model": input.aiConfig.model,
-            "temperature": 0.1,
-            "max_tokens": 1000,
+            "temperature": 0.0,
+            "max_tokens": 380,
             "messages": [
                 ["role": "system", "content": systemPrompt],
                 ["role": "user", "content": userContent]
@@ -333,11 +526,15 @@ public struct HybridMobilePlanner: MobilePlanning {
             mode: input.mode,
             textInputStrategy: input.textInputStrategy,
             modelUsed: actualModel,
-            latencyMs: latencyMs
+            latencyMs: latencyMs,
+            ttfaMs: latencyMs,
+            promptTokens: completion.promptTokens,
+            completionTokens: completion.completionTokens,
+            cachedPromptTokens: completion.cachedPromptTokens
         )
         #if canImport(OSLog)
         let firstAction = parsed.steps.first?.action?.summary ?? "none"
-        Self.logger.notice("requestRemotePlan OK respModel=\(actualModel, privacy: .public) latencyMs=\(latencyMs, privacy: .public) steps=\(parsed.steps.count, privacy: .public) firstAction=\(firstAction, privacy: .public)")
+        Self.logger.notice("requestRemotePlan OK respModel=\(actualModel, privacy: .public) latencyMs=\(latencyMs, privacy: .public) tok=\(completion.promptTokens ?? 0, privacy: .public)/\(completion.completionTokens ?? 0, privacy: .public) steps=\(parsed.steps.count, privacy: .public) firstAction=\(firstAction, privacy: .public)")
         #endif
         return parsed
     }
@@ -346,7 +543,7 @@ public struct HybridMobilePlanner: MobilePlanning {
         try extractChatCompletion(from: data).content
     }
 
-    private static func extractChatCompletion(from data: Data) throws -> (content: String, model: String?) {
+    private static func extractChatCompletion(from data: Data) throws -> (content: String, model: String?, promptTokens: Int?, completionTokens: Int?, cachedPromptTokens: Int?) {
         guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               let choices = root["choices"] as? [[String: Any]],
               let message = choices.first?["message"] as? [String: Any],
@@ -358,7 +555,12 @@ public struct HybridMobilePlanner: MobilePlanning {
             throw PlannerConnectionError.malformedResponse
         }
         let model = (root["model"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-        return (trimmed, model?.isEmpty == false ? model : nil)
+        let usage = root["usage"] as? [String: Any]
+        let promptTok = usage?["prompt_tokens"] as? Int
+        let compTok = usage?["completion_tokens"] as? Int
+        let details = usage?["prompt_tokens_details"] as? [String: Any]
+        let cacheHit = (usage?["prompt_cache_hit_tokens"] as? Int) ?? (details?["cached_tokens"] as? Int)
+        return (trimmed, model?.isEmpty == false ? model : nil, promptTok, compTok, cacheHit)
     }
 
     public static func parsePlanJSON(
@@ -366,7 +568,11 @@ public struct HybridMobilePlanner: MobilePlanning {
         mode: OperatingMode,
         textInputStrategy: TextInputStrategy,
         modelUsed: String? = nil,
-        latencyMs: Int? = nil
+        latencyMs: Int? = nil,
+        ttfaMs: Int? = nil,
+        promptTokens: Int? = nil,
+        completionTokens: Int? = nil,
+        cachedPromptTokens: Int? = nil
     ) throws -> MobilePlanOutput {
         let cleaned = stripCodeFence(rawText)
         let parsedObject: [String: Any]? = {
@@ -394,7 +600,12 @@ public struct HybridMobilePlanner: MobilePlanning {
                 ],
                 source: .remoteLLM,
                 modelUsed: modelUsed,
-                latencyMs: latencyMs
+                latencyMs: latencyMs,
+                isDone: true,
+                promptTokens: promptTokens,
+                completionTokens: completionTokens,
+                ttfaMs: ttfaMs,
+                cachedPromptTokens: cachedPromptTokens
             )
         }
 
@@ -449,7 +660,11 @@ public struct HybridMobilePlanner: MobilePlanning {
             source: .remoteLLM,
             modelUsed: modelUsed,
             latencyMs: latencyMs,
-            isDone: resolvedDone
+            isDone: resolvedDone,
+            promptTokens: promptTokens,
+            completionTokens: completionTokens,
+            ttfaMs: ttfaMs,
+            cachedPromptTokens: cachedPromptTokens
         )
     }
 

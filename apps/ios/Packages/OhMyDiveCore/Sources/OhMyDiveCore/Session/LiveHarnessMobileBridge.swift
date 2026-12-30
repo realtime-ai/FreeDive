@@ -99,7 +99,7 @@ public final class MobileActionExecutor: DeviceActionExecuting {
                 fromY: Double(fromY) / 1000.0,
                 toX: Double(toX) / 1000.0,
                 toY: Double(toY) / 1000.0,
-                durationMs: 320
+                durationMs: 180
             )
 
         case let .scroll(direction, _, x, y):
@@ -107,13 +107,13 @@ public final class MobileActionExecutor: DeviceActionExecuting {
             let cy = min(max(Double(y ?? 500) / 1000.0, 0.20), 0.80)
             switch direction {
             case .down:
-                return .swipe(fromX: cx, fromY: min(0.82, cy + 0.24), toX: cx, toY: max(0.18, cy - 0.24), durationMs: 300)
+                return .swipe(fromX: cx, fromY: min(0.82, cy + 0.24), toX: cx, toY: max(0.18, cy - 0.24), durationMs: 180)
             case .up:
-                return .swipe(fromX: cx, fromY: max(0.18, cy - 0.24), toX: cx, toY: min(0.82, cy + 0.24), durationMs: 300)
+                return .swipe(fromX: cx, fromY: max(0.18, cy - 0.24), toX: cx, toY: min(0.82, cy + 0.24), durationMs: 180)
             case .left:
-                return .swipe(fromX: min(0.85, cx + 0.26), fromY: cy, toX: max(0.15, cx - 0.26), toY: cy, durationMs: 280)
+                return .swipe(fromX: min(0.85, cx + 0.26), fromY: cy, toX: max(0.15, cx - 0.26), toY: cy, durationMs: 170)
             case .right:
-                return .swipe(fromX: max(0.15, cx - 0.26), fromY: cy, toX: min(0.85, cx + 0.26), toY: cy, durationMs: 280)
+                return .swipe(fromX: max(0.15, cx - 0.26), fromY: cy, toX: min(0.85, cx + 0.26), toY: cy, durationMs: 170)
             }
 
         case let .type(text, nil, nil, nil, _):

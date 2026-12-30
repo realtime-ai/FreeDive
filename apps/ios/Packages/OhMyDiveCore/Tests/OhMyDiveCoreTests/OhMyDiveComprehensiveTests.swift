@@ -1198,6 +1198,10 @@ struct OhMyDiveComprehensiveTests {
         #expect(store.activePlan?.isFinished == true)
         #expect(store.messages.last?.text.contains("复仇者联盟") == true)
         #expect(DiveSessionStore.transliterateToASCIIPinyin("复仇者联盟") == "fuchouzhelianmeng")
+        let speed = try #require(store.lastSpeedSummary)
+        #expect(speed.stepsExecuted == 1)
+        #expect(speed.samples.count == 2)
+        #expect(speed.totalWallMs >= 1)
     }
 
     @Test("Real-device fix: SafetyGuard 英文词边界不误杀 dianping/shopping，且全面屏 Home 自动转底部上滑")
@@ -1244,5 +1248,181 @@ struct OhMyDiveComprehensiveTests {
         } else {
             Issue.record("Expected bottom-edge swipe gesture for Face ID Home")
         }
+    }
+
+    @Test("Mac-aligned Plain-Text DSL + SSE Streaming + KV-Cache Thread + Exact-URL HEAD Warmup")
+    @MainActor
+    func macAlignedPlainTextDSLSSEAndKVCacheThread() async throws {
+        // 1) 验证对齐 Mac PhonePrompt 的 2 行纯文本协议（OCR #n 锚点 + 坐标 + swipe + handover + done）
+        let ocr = [
+            ScreenOCRLine(text: "美食", box: ScreenNormRect(x: 0.25, y: 0.25, width: 0.10, height: 0.04)),
+            ScreenOCRLine(text: "确认支付 ¥38.00", box: ScreenNormRect(x: 0.60, y: 0.88, width: 0.30, height: 0.05))
+        ]
+        let tapOut = try MobileFastDSL.parse(
+            "think 点美食分类\ntap #1",
+            mode: .hardware,
+            screenLines: ocr,
+            textInputStrategy: .hidUnicode,
+            modelUsed: "deepseek-flash",
+            latencyMs: 280,
+            ttfaMs: 240,
+            promptTokens: 900,
+            completionTokens: 9,
+            cachedPromptTokens: 720
+        )
+        #expect(tapOut.isDone == false)
+        #expect(tapOut.planTitle == "点美食分类")
+        #expect(tapOut.completionTokens == 9)
+        #expect(tapOut.cachedPromptTokens == 720)
+        #expect(tapOut.steps.first?.targetLabel == "美食")
+        if case let .tap(x, y, label) = tapOut.steps.first?.action {
+            #expect(abs(x - 0.30) < 0.01)
+            #expect(abs(y - 0.27) < 0.01)
+            #expect(label == "美食")
+        } else {
+            Issue.record("Expected tap resolved from OCR #1")
+        }
+
+        // 高危按钮通过 #2 锚点解析后，仍保留完整 targetLabel 供 SafetyGuard 拦截
+        let payOut = try MobileFastDSL.parse(
+            "think 点确认支付\ntap #2",
+            mode: .hardware,
+            screenLines: ocr,
+            textInputStrategy: .hidUnicode
+        )
+        #expect(payOut.steps.first?.targetLabel == "确认支付 ¥38.00")
+        let guardReq = SafetyGuard(level: .highRiskOnly).evaluate(
+            action: try #require(payOut.steps.first?.action),
+            targetLabel: payOut.steps.first?.targetLabel,
+            screenContext: "",
+            appName: "美团"
+        )
+        #expect(guardReq?.category == .payment)
+
+        // 2) 验证 SSE 流式增量解析（含 stream:true、stream_options、prompt_cache_hit_tokens、无 response_format）
+        let http = MockHTTPTransport()
+        let sseBody = """
+        data: {"model":"deepseek-flash","choices":[{"delta":{"content":"think 回主屏\\n"}}]}
+
+        data: {"model":"deepseek-flash","choices":[{"delta":{"content":"home\\n"}}]}
+
+        data: {"model":"deepseek-flash","choices":[],"usage":{"prompt_tokens":1180,"completion_tokens":7,"prompt_cache_hit_tokens":960}}
+
+        data: [DONE]
+        """
+        await http.configure(statusCode: 200, jsonString: sseBody)
+        let planner = HybridMobilePlanner(http: http)
+        var thread = MobileContextThread(keepScreenshots: 2)
+        thread.reset(goal: "打开美团")
+        for i in 1...4 {
+            thread.appendObservation(step: i, note: nil, ocrPrompt: "#1 \"美团\" (300,270)", jpeg: Data([UInt8(i), 0xD8]))
+            thread.appendAssistant("think 回主屏\nhome")
+        }
+        // 滞回裁剪后活跃截图不超过 keepScreenshots (2)
+        let activeImages = thread.entries.filter { $0.jpeg != nil && !$0.imageDropped }.count
+        #expect(activeImages == 2)
+
+        let input = MobilePlanInput(
+            goal: "打开美团",
+            mode: .hardware,
+            screenLines: ocr,
+            screenJPEG: Data([0xFF, 0xD8]),
+            recentMessages: [],
+            textInputStrategy: .hidUnicode,
+            aiConfig: AIConfig(),
+            apiKey: "sk-test-123",
+            cloudHost: "ohmydive.dot.cc"
+        )
+        let streamedOut = await planner.planFastStreamed(input, thread: thread)
+        #expect(streamedOut.source == .remoteLLM)
+        #expect(streamedOut.modelUsed == "deepseek-flash")
+        #expect(streamedOut.planTitle == "回主屏")
+        #expect(streamedOut.completionTokens == 7)
+        #expect(streamedOut.cachedPromptTokens == 960)
+        #expect(streamedOut.steps.first?.action == .home)
+
+        let req = try #require(await http.capturedRequests.first)
+        let reqObj = try #require(try JSONSerialization.jsonObject(with: req.httpBody ?? Data()) as? [String: Any])
+        #expect(reqObj["stream"] as? Bool == true)
+        #expect((reqObj["thinking"] as? [String: Any])?["type"] as? String == "disabled")
+        #expect(reqObj["response_format"] == nil)
+
+        // 3) 验证 prewarm 直接对实际 chat/completions 路径发 HEAD（对齐 Mac PlannerTransport）
+        await planner.prewarm(config: AIConfig(), force: true)
+        let headReq = try #require(await http.capturedRequests.last)
+        #expect(headReq.httpMethod == "HEAD")
+        #expect(headReq.url?.absoluteString == "https://api.deepseek.com/v1/chat/completions")
+    }
+
+    @Test("Real-device fix: 自动循环按需单次 OCR 防 ocrLines=0，且换页重规划永不丢弃截图")
+    @MainActor
+    func autoLoopOnDemandOCRAndReplanNeverDropsScreenshot() async throws {
+        final class CountingOCR: ScreenTextRecognizing, @unchecked Sendable {
+            private let lock = NSLock()
+            private var _calls = 0
+            var calls: Int { lock.withLock { _calls } }
+            func recognizeText(inJPEG jpegData: Data) async -> [ScreenOCRLine] {
+                lock.withLock { _calls += 1 }
+                return [
+                    ScreenOCRLine(text: "6", box: ScreenNormRect(x: 0.60, y: 0.66, width: 0.12, height: 0.08))
+                ]
+            }
+        }
+
+        final class SequenceStreamHTTP: HTTPTransport, @unchecked Sendable {
+            private let lock = NSLock()
+            private var bodies: [Data] = []
+            var capturedBodies: [Data] { lock.withLock { bodies } }
+            func data(for request: URLRequest) async throws -> (Data, URLResponse) {
+                let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                return (Data(), resp)
+            }
+            func streamLines(for request: URLRequest) async throws -> (AsyncThrowingStream<String, Error>, HTTPURLResponse) {
+                let body = request.httpBody ?? Data()
+                lock.withLock { bodies.append(body) }
+                let sse = """
+                data: {"model":"deepseek-flash","choices":[{"delta":{"content":"think 读到数字6\\ndone \\"已识别到按键6\\"\\n"}}]}
+
+                data: {"model":"deepseek-flash","choices":[],"usage":{"prompt_tokens":900,"completion_tokens":12,"prompt_cache_hit_tokens":384}}
+
+                data: [DONE]
+                """
+                let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                let stream = AsyncThrowingStream<String, Error> { c in
+                    for l in sse.components(separatedBy: .newlines) { c.yield(l) }
+                    c.finish()
+                }
+                return (stream, resp)
+            }
+        }
+
+        let ocr = CountingOCR()
+        let http = SequenceStreamHTTP()
+        let secrets = InMemorySecretStore()
+        try secrets.saveSecret("sk-test-ondemand", account: DiveSessionStore.apiKeySecretAccount)
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ohmydive-ondemand-\(UUID().uuidString)")
+        let store = DiveSessionStore(
+            actuator: MockHardwareActuator(connected: true, simulatedLatencyMs: 0),
+            bridge: AppGroupBridge(directory: dir),
+            secretStore: secrets,
+            planner: HybridMobilePlanner(http: http),
+            textRecognizer: ocr
+        )
+        store.mode = .hardware
+        store.autoContinueHardwareLoop = true
+        let epoch = store.beginScreenShareEpoch()
+        store.startScreenShareSession()
+        // 先注入一帧但模拟刚到达尚未完成 OCR 的状态
+        store.latestFrameJPEG = Data([0xFF, 0xD8, 0xFF, 0xD9])
+        store.latestFrameHash = 888
+        store.latestScreenText = []
+
+        await store.submitUserPrompt("按 6")
+        #expect(ocr.calls >= 1)
+        let sentBody = try #require(http.capturedBodies.first)
+        let sentText = String(data: sentBody, encoding: .utf8) ?? ""
+        #expect(sentText.contains("#1 \\\"6\\\"") || sentText.contains("#1 \"6\""))
+        #expect(sentText.contains("data:image/jpeg;base64,"))
+        #expect(epoch > 0)
     }
 }

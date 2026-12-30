@@ -160,6 +160,77 @@ public struct ChatEntry: Identifiable, Equatable, Sendable {
     }
 }
 
+public struct StepSpeedSample: Equatable, Sendable {
+    public let stepIndex: Int
+    public let waitFrameMs: Int
+    public let settleMs: Int
+    public let llmMs: Int
+    public let ttfaMs: Int
+    public let execMs: Int
+    public let jpegBytes: Int
+    public let promptTokens: Int?
+    public let completionTokens: Int?
+    public let cachedPromptTokens: Int?
+
+    public var totalMs: Int { waitFrameMs + settleMs + llmMs + execMs }
+
+    public init(
+        stepIndex: Int,
+        waitFrameMs: Int,
+        settleMs: Int,
+        llmMs: Int,
+        ttfaMs: Int? = nil,
+        execMs: Int,
+        jpegBytes: Int,
+        promptTokens: Int? = nil,
+        completionTokens: Int? = nil,
+        cachedPromptTokens: Int? = nil
+    ) {
+        self.stepIndex = stepIndex
+        self.waitFrameMs = waitFrameMs
+        self.settleMs = settleMs
+        self.llmMs = llmMs
+        self.ttfaMs = ttfaMs ?? llmMs
+        self.execMs = execMs
+        self.jpegBytes = jpegBytes
+        self.promptTokens = promptTokens
+        self.completionTokens = completionTokens
+        self.cachedPromptTokens = cachedPromptTokens
+    }
+}
+
+public struct SessionSpeedSummary: Equatable, Sendable {
+    public let totalWallMs: Int
+    public let stepsExecuted: Int
+    public let replanCount: Int
+    public let samples: [StepSpeedSample]
+
+    public var avgStepMs: Int {
+        guard !samples.isEmpty else { return totalWallMs }
+        return samples.map(\.totalMs).reduce(0, +) / samples.count
+    }
+
+    public var avgLlmMs: Int {
+        guard !samples.isEmpty else { return 0 }
+        return samples.map(\.llmMs).reduce(0, +) / samples.count
+    }
+
+    public var avgWaitFrameMs: Int {
+        guard !samples.isEmpty else { return 0 }
+        return samples.map(\.waitFrameMs).reduce(0, +) / samples.count
+    }
+
+    public var avgSettleMs: Int {
+        guard !samples.isEmpty else { return 0 }
+        return samples.map(\.settleMs).reduce(0, +) / samples.count
+    }
+
+    public var avgExecMs: Int {
+        guard !samples.isEmpty else { return 0 }
+        return samples.map(\.execMs).reduce(0, +) / samples.count
+    }
+}
+
 public struct CalibrationStatus: Equatable, Sendable {
     public var targetX: Double
     public var targetY: Double
@@ -230,6 +301,7 @@ public final class DiveSessionStore {
     public var onRequestVoiceStop: (() -> Void)?
     public var onLiveActivitySync: ((SharedLiveActivitySnapshot) -> Void)?
     public var onBeforePlanCapture: (() async -> Void)?
+    public var onAfterHardwareAction: (() -> Void)?
     public var onPreparePasteboardText: ((String) -> Bool)?
     public var onTraceEvent: ((String) -> Void)?
 
@@ -319,6 +391,7 @@ public final class DiveSessionStore {
     public var lastPlanSource: PlanSource = .offlineDemo
     public private(set) var lastModelUsed: String?
     public private(set) var lastPlanLatencyMs: Int?
+    public private(set) var lastSpeedSummary: SessionSpeedSummary?
     public var statusBanner: String?
 
     // 真实 ESP32 伴侣硬件与 LiveHarness 共享状态
@@ -387,7 +460,24 @@ public final class DiveSessionStore {
     private var consecutiveWaitCycles: Int = 0
     private var consecutiveStaleReplans: Int = 0
     private var lastExecutedActionSummary: String?
+    private var lastExecutedHardwareAction: HardwareAction?
     private var consecutiveSameActionCount: Int = 0
+    private var turnStartedAt: Date = Date()
+    private var pendingWaitFrameMs: Int = 0
+    private var pendingSettleMs: Int = 0
+    private var currentTurnLlmMs: Int = 0
+    private var currentTurnTtfaMs: Int = 0
+    private var currentTurnJpegBytes: Int = 0
+    private var currentTurnPromptTokens: Int?
+    private var currentTurnCompletionTokens: Int?
+    private var currentTurnCachedTokens: Int?
+    private var currentTurnReplanCount: Int = 0
+    private var currentTurnSpeedSamples: [StepSpeedSample] = []
+    private var fastContextThread = MobileContextThread(keepScreenshots: 2)
+    private var lastStepNoteForThread: String?
+    private var lastFrameUnchangedForSkip: Bool = false
+    private var consecutiveUnchangedSteps: Int = 0
+    private var lastSentScreenObservation: ScreenObservationSnapshot?
     private var activePlanObservation: ScreenObservationSnapshot?
     private var activePlanHasExecutedHardwareAction: Bool = false
     private var pendingApprovalObservation: ScreenObservationSnapshot?
@@ -406,6 +496,7 @@ public final class DiveSessionStore {
         latestFrameHash = 0
         latestScreenText = []
         latestOCRObservationSequence = nil
+        lastSentScreenObservation = nil
         activePlanObservation = nil
         pendingApprovalObservation = nil
         awaitingFreshObservation = false
@@ -597,6 +688,16 @@ public final class DiveSessionStore {
 
     public func dismissStatusBanner() {
         statusBanner = nil
+    }
+
+    /// 启动时或开启看屏时预热大模型 HTTP/2 + TLS 长连接（对齐 Mac 端 `PlannerTransport` 25s 防抖 `HEAD` 预热实际接口）。
+    public func prewarmAIPlannerConnection(force: Bool = false) async {
+        guard aiConfig.enabled, hasAPIKey else { return }
+        await planner.prewarm(config: aiConfig, force: force)
+    }
+
+    public func setNetworkMetricsHandler(_ handler: (@Sendable (NetworkTransactionMetrics) -> Void)?) {
+        planner.setNetworkMetricsHandler(handler)
     }
 
     // MARK: - Hardware & BLE Lifecycle
@@ -829,6 +930,7 @@ public final class DiveSessionStore {
             height: 1170
         )
         statusBanner = "已开启 ScreenCaptureKit 进程内看屏"
+        Task { await self.prewarmAIPlannerConnection() }
     }
 
     public func recordCapturedFrame(
@@ -855,11 +957,14 @@ public final class DiveSessionStore {
             }
             if let jpegData, !jpegData.isEmpty {
                 // 新帧到达后立即作废上一帧的 OCR 缓存，确保在当前帧 OCR 完成前不会把旧文字混入新图；
-                // 使用单飞合并队列避免高频刷新反复取消在途 Vision 任务导致 OCR 长期饥饿
+                // 自动多步硬件循环执行期间采用 Mac 端同款「落稳后按需单次 OCR」，避免 8fps 动画帧占满 ANE 导致规划时 ocrLines=0；
+                // 空闲或单步模式仍使用单飞合并后台 OCR 队列。
                 latestScreenText = []
                 latestOCRObservationSequence = nil
                 latestFrameJPEG = jpegData
-                scheduleOnDeviceOCR(for: jpegData, epoch: screenShareEpoch, frameSeq: observationSequence)
+                if !(autoContinueHardwareLoop && isExecuting) {
+                    scheduleOnDeviceOCR(for: jpegData, epoch: screenShareEpoch, frameSeq: observationSequence)
+                }
             }
         } else {
             screenMetrics.framesSkippedStatic += 1
@@ -1060,7 +1165,27 @@ public final class DiveSessionStore {
         consecutiveWaitCycles = 0
         consecutiveStaleReplans = 0
         lastExecutedActionSummary = nil
+        lastExecutedHardwareAction = nil
         consecutiveSameActionCount = 0
+        turnStartedAt = Date()
+        pendingWaitFrameMs = 0
+        pendingSettleMs = 0
+        currentTurnLlmMs = 0
+        currentTurnTtfaMs = 0
+        currentTurnJpegBytes = 0
+        currentTurnPromptTokens = nil
+        currentTurnCompletionTokens = nil
+        currentTurnCachedTokens = nil
+        currentTurnReplanCount = 0
+        currentTurnSpeedSamples = []
+        lastSpeedSummary = nil
+        fastContextThread.reset(goal: prompt)
+        lastStepNoteForThread = nil
+        lastFrameUnchangedForSkip = false
+        consecutiveUnchangedSteps = 0
+        lastSentScreenObservation = nil
+        planner.cancelInFlight(reason: "new_prompt")
+        Task { await self.prewarmAIPlannerConnection() }
         isPlanning = true
         isExecuting = true
         onTraceEvent?("PROMPT start mode=\(mode.rawValue) goal=\(prompt)")
@@ -1089,11 +1214,45 @@ public final class DiveSessionStore {
         await planAndRun(goal: goalToContinue, generation: activeTurnGeneration, forceApprovalForFirstAction: false)
     }
 
-    private func planAndRun(goal: String, generation: UInt64, forceApprovalForFirstAction: Bool) async {
+    private func planAndRun(
+        goal: String,
+        generation: UInt64,
+        forceApprovalForFirstAction: Bool,
+        forceSendScreenshot: Bool = false
+    ) async {
         // 真机前台录屏时，等待软件键盘收起与对话气泡落稳后再锁定截图，避免自录动画把本轮规划误判为换页
         if let onBeforePlanCapture {
             await onBeforePlanCapture()
             guard generation == activeTurnGeneration else { return }
+        }
+
+        let useFastStreamed = (mode == .hardware && autoContinueHardwareLoop && aiConfig.enabled && hasAPIKey)
+
+        // Mac 端同款按需 OCR：自动多步硬件循环落稳后，对当前这一张定格帧执行一次干净的端侧 Vision OCR，
+        // 避免 8fps 过渡动画帧把 ANE 占满导致规划时 ocrLines=0，保证每一步都能精准命中 #n 文本锚点。
+        var settledJPEG = latestFrameJPEG
+        var settledOCR = activeFrameScreenText
+        if useFastStreamed, hasLiveScreenFrame, let jpegForOCR = latestFrameJPEG,
+           latestOCRObservationSequence != observationSequence {
+            let targetEpoch = screenShareEpoch
+            let targetSeq = observationSequence
+            pendingOCRRequest = nil
+            activeOCRTask?.cancel()
+            activeOCRTask = nil
+            let recognized = await textRecognizer.recognizeText(inJPEG: jpegForOCR)
+            guard generation == activeTurnGeneration else { return }
+            if screenShareEpoch == targetEpoch {
+                let ordered = ScreenOCRFormatter.inReadingOrder(recognized)
+                if observationSequence == targetSeq {
+                    updateScreenOCR(ordered, forObservationSequence: targetSeq)
+                    settledOCR = activeFrameScreenText
+                    settledJPEG = latestFrameJPEG
+                } else {
+                    // 动态背景（如天气云层）在 ~70ms OCR 期间推进了新帧，仍保留与该截图成对的 OCR 结果
+                    settledOCR = ordered
+                    settledJPEG = jpegForOCR
+                }
+            }
         }
 
         // 锁定规划器实际读取的那一帧快照，回包后必须严格核对帧版本未漂移
@@ -1101,11 +1260,19 @@ public final class DiveSessionStore {
         let plannedHadLiveFrame = hasLiveScreenFrame
 
         let recentHistory = messages.suffix(6).map { "\($0.role.rawValue): \($0.text)" }
+        let sameAsLastSent = lastSentScreenObservation.map { plannedObservation.isSameScreenFrame(as: $0) } ?? false
+        let omitDuplicateScreenshot = !forceSendScreenshot
+            && useFastStreamed
+            && autoHardwareStepCount > 0
+            && sameAsLastSent
+            && lastFrameUnchangedForSkip
+            && consecutiveUnchangedSteps == 1
+        let imageForStep: Data? = omitDuplicateScreenshot ? nil : settledJPEG
         let planInput = MobilePlanInput(
             goal: goal,
             mode: mode,
-            screenLines: activeFrameScreenText,
-            screenJPEG: latestFrameJPEG,
+            screenLines: settledOCR,
+            screenJPEG: imageForStep,
             recentMessages: recentHistory,
             executedActions: executedStepHistory,
             textInputStrategy: textInputStrategy,
@@ -1113,15 +1280,44 @@ public final class DiveSessionStore {
             apiKey: secretStore.loadSecret(account: Self.apiKeySecretAccount),
             cloudHost: cloudConfig.mqttHost
         )
-        let output = await planner.plan(planInput)
+        let jpegSize = imageForStep?.count ?? 0
+        let planCallStart = Date()
+        let output: MobilePlanOutput
+        var pendingFastThread: MobileContextThread?
+        if useFastStreamed {
+            let ocrPrompt = ScreenOCRFormatter.formatPrompt(settledOCR)
+            var stepThread = fastContextThread
+            stepThread.appendObservation(
+                step: autoHardwareStepCount + 1,
+                note: lastStepNoteForThread,
+                ocrPrompt: ocrPrompt,
+                jpeg: aiConfig.sendScreenImage ? imageForStep : nil
+            )
+            output = await planner.planFastStreamed(planInput, thread: stepThread)
+            if generation == activeTurnGeneration && output.source == .remoteLLM {
+                if let raw = output.rawAssistantText, !raw.isEmpty {
+                    stepThread.appendAssistant(raw)
+                }
+                pendingFastThread = stepThread
+            }
+        } else {
+            output = await planner.plan(planInput)
+        }
+        let measuredLlmMs = output.latencyMs ?? max(1, Int(Date().timeIntervalSince(planCallStart) * 1000))
         isPlanning = false
         guard generation == activeTurnGeneration else { return }
 
         lastPlanSource = output.source
         lastModelUsed = output.modelUsed
-        lastPlanLatencyMs = output.latencyMs
+        lastPlanLatencyMs = measuredLlmMs
+        currentTurnLlmMs = measuredLlmMs
+        currentTurnTtfaMs = output.ttfaMs ?? measuredLlmMs
+        currentTurnJpegBytes = jpegSize
+        currentTurnPromptTokens = output.promptTokens
+        currentTurnCompletionTokens = output.completionTokens
+        currentTurnCachedTokens = output.cachedPromptTokens
         activePlanReportedDone = output.isDone
-        onTraceEvent?("PLAN source=\(output.source.rawValue) model=\(output.modelUsed ?? "-") latencyMs=\(output.latencyMs ?? 0) done=\(output.isDone) steps=\(output.steps.count) firstAction=\(output.steps.first?.action?.summary ?? "none") reply=\(output.reply.prefix(80))")
+        onTraceEvent?("PLAN source=\(output.source.rawValue) model=\(output.modelUsed ?? "-") ttfaMs=\(currentTurnTtfaMs) latencyMs=\(measuredLlmMs) tok=\(output.promptTokens ?? 0)/\(output.completionTokens ?? 0) cacheHit=\(output.cachedPromptTokens ?? 0) ocrLines=\(settledOCR.count) jpegB=\(jpegSize) done=\(output.isDone) firstAction=\(output.steps.first?.action?.summary ?? "none")")
         if let notice = output.fallbackNotice {
             statusBanner = notice
         }
@@ -1149,12 +1345,18 @@ public final class DiveSessionStore {
             }()
 
             if frameDrifted {
-                // 自动多步循环中若规划期间发生真实换页（如开屏广告刚结束），直接基于最新画面重新观测规划
+                // 自动多步循环中若规划期间发生真实换页（如开屏广告刚结束），直接基于最新画面强制带图重规划
                 if autoContinueHardwareLoop && hasLiveScreenFrame && consecutiveStaleReplans < 3 && autoHardwareStepCount < maxAutoHardwareSteps {
                     consecutiveStaleReplans += 1
+                    currentTurnReplanCount += 1
                     onTraceEvent?("PLAN real-page-change replan #\(consecutiveStaleReplans)")
                     isPlanning = true
-                    await planAndRun(goal: goal, generation: generation, forceApprovalForFirstAction: forceApprovalForFirstAction)
+                    await planAndRun(
+                        goal: goal,
+                        generation: generation,
+                        forceApprovalForFirstAction: forceApprovalForFirstAction,
+                        forceSendScreenshot: true
+                    )
                     return
                 }
                 var stalePlan = plan
@@ -1174,6 +1376,13 @@ public final class DiveSessionStore {
                 return
             }
             consecutiveStaleReplans = 0
+        }
+
+        if let committedThread = pendingFastThread {
+            fastContextThread = committedThread
+            if imageForStep != nil {
+                lastSentScreenObservation = plannedObservation
+            }
         }
 
         activePlanObservation = plannedHadLiveFrame ? plannedObservation : nil
@@ -1288,6 +1497,7 @@ public final class DiveSessionStore {
         sendToActuator: Bool,
         markHardwareStopped: Bool
     ) async {
+        planner.cancelInFlight(reason: reason)
         let completedTitles = activePlan?.steps.filter { $0.state == .done }.map(\.title) ?? []
         activeTurnGeneration = harness.interruptCurrent(reason: reason, executedActions: completedTitles)
         if markHardwareStopped && esp32Actuator != nil {
@@ -1377,7 +1587,7 @@ public final class DiveSessionStore {
             } else if consecutiveWaitCycles < 3 {
                 consecutiveWaitCycles += 1
                 onTraceEvent?("LOOP wait-cycle #\(consecutiveWaitCycles) for loading screen")
-                try? await Task.sleep(for: .milliseconds(900))
+                try? await Task.sleep(for: .milliseconds(550))
                 guard generation == activeTurnGeneration,
                       mode == .hardware,
                       hasLiveScreenFrame,
@@ -1408,8 +1618,35 @@ public final class DiveSessionStore {
                 replyText = "「\(finished.title)」\(modeHint)。需要接着处理下一步吗？"
             }
             pendingPlanReply = nil
+            // 若最后一轮仅读屏汇报未下发硬件动作，也把本轮规划耗时纳入统计
+            if mode == .hardware && !activePlanHasExecutedHardwareAction && lastPlanSource == .remoteLLM {
+                currentTurnSpeedSamples.append(StepSpeedSample(
+                    stepIndex: autoHardwareStepCount + 1,
+                    waitFrameMs: pendingWaitFrameMs,
+                    settleMs: pendingSettleMs,
+                    llmMs: currentTurnLlmMs,
+                    ttfaMs: currentTurnTtfaMs,
+                    execMs: 0,
+                    jpegBytes: currentTurnJpegBytes,
+                    promptTokens: currentTurnPromptTokens,
+                    completionTokens: currentTurnCompletionTokens,
+                    cachedPromptTokens: currentTurnCachedTokens
+                ))
+            }
+            let wallMs = max(1, Int(Date().timeIntervalSince(turnStartedAt) * 1000))
+            let summary = SessionSpeedSummary(
+                totalWallMs: wallMs,
+                stepsExecuted: autoHardwareStepCount,
+                replanCount: currentTurnReplanCount,
+                samples: currentTurnSpeedSamples
+            )
+            lastSpeedSummary = summary
             messages.append(ChatEntry(role: .assistant, text: replyText))
-            onTraceEvent?("DONE stepsExecuted=\(autoHardwareStepCount) reply=\(replyText.prefix(120))")
+            let compTokensList = currentTurnSpeedSamples.compactMap(\.completionTokens)
+            let avgCompTok = compTokensList.isEmpty ? 0 : (compTokensList.reduce(0, +) / compTokensList.count)
+            let totalCacheHit = currentTurnSpeedSamples.compactMap(\.cachedPromptTokens).reduce(0, +)
+            onTraceEvent?("SUMMARY totalMs=\(summary.totalWallMs) steps=\(summary.stepsExecuted) avgStepMs=\(summary.avgStepMs) avgWaitMs=\(summary.avgWaitFrameMs) avgSettleMs=\(summary.avgSettleMs) avgLlmMs=\(summary.avgLlmMs) avgExecMs=\(summary.avgExecMs) avgCompTok=\(avgCompTok) cacheHitTok=\(totalCacheHit) replans=\(summary.replanCount)")
+            onTraceEvent?("DONE stepsExecuted=\(autoHardwareStepCount) reply=\(replyText.prefix(160))")
         }
         isExecuting = false
         pausedStepIndex = nil
@@ -1421,9 +1658,32 @@ public final class DiveSessionStore {
         afterObservation: ScreenObservationSnapshot?
     ) async {
         awaitingFreshObservation = true
-        let deadline = Date().addingTimeInterval(2.2)
-        var sawFreshFrame = false
-        while Date() < deadline {
+        onAfterHardwareAction?()
+
+        // 对齐 Mac 端 `PhoneAgentEngine.look(settle: .afterAction)`:
+        // 50ms 节拍动态监测首帧变化；录屏 8fps + 2% 帧差去噪后连续 2 拍静默即认定落稳，随后在 planAndRun 执行一次干净的按需 OCR。
+        let isTransitionAction: Bool = {
+            switch lastExecutedHardwareAction {
+            case .swipe, .home, .longPress: return true
+            default: return false
+            }
+        }()
+        let maxWaitMs = isTransitionAction ? 650 : 520
+        let noChangeCapMs = isTransitionAction ? 360 : 240
+
+        let loopStart = Date()
+        var reactedAt: Date?
+        var reacted = false
+        var stableTicks = 0
+        var lastSeq = observationSequence
+
+        if let prev = afterObservation, !captureObservationSnapshot().isSameScreenFrame(as: prev) {
+            reacted = true
+            reactedAt = loopStart
+        }
+
+        while Int(Date().timeIntervalSince(loopStart) * 1000) < maxWaitMs {
+            try? await Task.sleep(for: .milliseconds(50))
             guard generation == activeTurnGeneration,
                   mode == .hardware,
                   hasLiveScreenFrame,
@@ -1432,21 +1692,52 @@ public final class DiveSessionStore {
                 isExecuting = false
                 return
             }
-            if let prev = afterObservation,
-               !captureObservationSnapshot().isSameScreenFrame(as: prev) {
-                sawFreshFrame = true
+            let elapsedMs = Int(Date().timeIntervalSince(loopStart) * 1000)
+            let curSeq = observationSequence
+            if curSeq != lastSeq {
+                lastSeq = curSeq
+                if !reacted {
+                    reacted = true
+                    reactedAt = Date()
+                    stableTicks = 0
+                } else {
+                    stableTicks = 0
+                }
+            } else if reacted {
+                stableTicks += 1
+            }
+
+            if !reacted && elapsedMs >= noChangeCapMs {
                 break
             }
-            try? await Task.sleep(for: .milliseconds(80))
-        }
-        // 新帧到达后再留短暂窗口让动画落稳并等待端侧 OCR（若已超时则直接用最新截图继续，DeepSeek Flash 支持原图视觉）
-        if sawFreshFrame {
-            try? await Task.sleep(for: .milliseconds(420))
-            let ocrDeadline = Date().addingTimeInterval(0.35)
-            while activeFrameScreenText.isEmpty && Date() < ocrDeadline {
-                try? await Task.sleep(for: .milliseconds(50))
+            if reacted && stableTicks >= 2 {
+                break
             }
         }
+
+        let endAt = Date()
+        let waitFrameMs: Int
+        let settleMs: Int
+        if let rAt = reactedAt {
+            waitFrameMs = max(0, Int(rAt.timeIntervalSince(loopStart) * 1000))
+            settleMs = max(0, Int(endAt.timeIntervalSince(rAt) * 1000))
+        } else {
+            waitFrameMs = max(0, Int(endAt.timeIntervalSince(loopStart) * 1000))
+            settleMs = 0
+        }
+
+        lastFrameUnchangedForSkip = !reacted
+        if reacted {
+            consecutiveUnchangedSteps = 0
+            lastStepNoteForThread = (lastStepNoteForThread ?? "已执行。") + "画面有变化。"
+        } else {
+            consecutiveUnchangedSteps += 1
+            lastStepNoteForThread = (lastStepNoteForThread ?? "已执行。") + "画面没有变化，请换做法勿重复。"
+        }
+
+        pendingWaitFrameMs = waitFrameMs
+        pendingSettleMs = settleMs
+
         guard generation == activeTurnGeneration,
               mode == .hardware,
               hasLiveScreenFrame,
@@ -1459,7 +1750,7 @@ public final class DiveSessionStore {
         activePlanObservation = nil
         activePlanHasExecutedHardwareAction = false
         isPlanning = true
-        onTraceEvent?("LOOP next-step freshFrame=\(sawFreshFrame) ocrLines=\(activeFrameScreenText.count) stepCount=\(autoHardwareStepCount)")
+        onTraceEvent?("LOOP next-step freshFrame=\(reacted) waitFrameMs=\(waitFrameMs) settleMs=\(settleMs) ocrLines=\(activeFrameScreenText.count) stepCount=\(autoHardwareStepCount)")
         let goalToContinue = activeGoalText.isEmpty ? (activePlan?.title ?? "继续当前任务") : activeGoalText
         await planAndRun(goal: goalToContinue, generation: generation, forceApprovalForFirstAction: false)
     }
@@ -1528,8 +1819,27 @@ public final class DiveSessionStore {
         let capabilities = harness.resolveCapabilities(mode: mode, hasFrame: hasFrameForStep, hardwareInputReady: hwReady)
         lastStepCapabilities = capabilities
 
-        // 若硬件模式下画面已漂移（例如在等待就绪/审批期间换页），直接中止旧坐标动作并提示重规划
+        // 若硬件模式下画面已漂移（例如在等待就绪/审批期间换页），自动多步模式立即带图重规划，单步模式中止并提示重规划
         if mode == .hardware, step.action != nil, let blockReason = dispatchBlockReason, hasFrameForStep {
+            if autoContinueHardwareLoop,
+               !hardwareEmergencyStopped,
+               lastPlanSource == .remoteLLM,
+               hasLiveScreenFrame,
+               consecutiveStaleReplans < 3,
+               autoHardwareStepCount < maxAutoHardwareSteps {
+                consecutiveStaleReplans += 1
+                currentTurnReplanCount += 1
+                onTraceEvent?("EXEC pre-dispatch frame-drift replan #\(consecutiveStaleReplans)")
+                isPlanning = true
+                let goalToContinue = activeGoalText.isEmpty ? freshPlan.title : activeGoalText
+                await planAndRun(
+                    goal: goalToContinue,
+                    generation: generation,
+                    forceApprovalForFirstAction: forceApprovalNextStep,
+                    forceSendScreenshot: true
+                )
+                return false
+            }
             freshPlan.steps[index].state = .cancelled
             freshPlan.isFinished = true
             activePlan = freshPlan
@@ -1606,6 +1916,7 @@ public final class DiveSessionStore {
                 }
                 if mode == .hardware {
                     autoHardwareStepCount += 1
+                    lastExecutedHardwareAction = action
                     let actionSummary = action.summary
                     if actionSummary == lastExecutedActionSummary {
                         consecutiveSameActionCount += 1
@@ -1613,9 +1924,25 @@ public final class DiveSessionStore {
                         lastExecutedActionSummary = actionSummary
                         consecutiveSameActionCount = 1
                     }
+                    let sample = StepSpeedSample(
+                        stepIndex: autoHardwareStepCount,
+                        waitFrameMs: pendingWaitFrameMs,
+                        settleMs: pendingSettleMs,
+                        llmMs: currentTurnLlmMs,
+                        ttfaMs: currentTurnTtfaMs,
+                        execMs: receipt.latencyMs,
+                        jpegBytes: currentTurnJpegBytes,
+                        promptTokens: currentTurnPromptTokens,
+                        completionTokens: currentTurnCompletionTokens,
+                        cachedPromptTokens: currentTurnCachedTokens
+                    )
+                    currentTurnSpeedSamples.append(sample)
+                    pendingWaitFrameMs = 0
+                    pendingSettleMs = 0
                     let histEntry = "\(step.title)：\(actionSummary)（\(receipt.latencyMs)ms）"
+                    lastStepNoteForThread = "已执行\(histEntry)。"
                     executedStepHistory.append(histEntry)
-                    onTraceEvent?("EXEC #\(autoHardwareStepCount) \(histEntry)")
+                    onTraceEvent?("EXEC #\(autoHardwareStepCount) \(histEntry) | SPEED wait=\(sample.waitFrameMs)ms settle=\(sample.settleMs)ms ttfa=\(sample.ttfaMs)ms llm=\(sample.llmMs)ms exec=\(sample.execMs)ms total=\(sample.totalMs)ms compTok=\(sample.completionTokens ?? 0) cacheHit=\(sample.cachedPromptTokens ?? 0)")
                     if autoContinueHardwareLoop && consecutiveSameActionCount == 2 {
                         executedStepHistory.append("⚠️ 警告：动作「\(actionSummary)」已连续重复 2 次且未达成跳转，禁止再重复此动作，请立刻改换其他策略（如先执行 home 回主屏幕再下滑搜索）！")
                     }
@@ -1721,7 +2048,7 @@ public final class DiveSessionStore {
         }
         if case .home = action, useSwipeGestureForHome {
             return try await runner.execute(
-                .swipe(fromX: 0.50, fromY: 0.995, toX: 0.50, toY: 0.45, durationMs: 260)
+                .swipe(fromX: 0.50, fromY: 0.995, toX: 0.50, toY: 0.45, durationMs: 180)
             )
         }
         guard case let .typeText(rawText, strategy) = action else {
@@ -1734,10 +2061,10 @@ public final class DiveSessionStore {
 
         if hasNonASCII || strategy == .pasteboard {
             if let preparePasteboard = onPreparePasteboardText, !bodyText.isEmpty, preparePasteboard(bodyText) {
-                try? await Task.sleep(for: .milliseconds(45))
+                try? await Task.sleep(for: .milliseconds(35))
                 let pasteReceipt = try await runner.execute(.hotkey(keys: ["cmd", "v"]))
                 if shouldSubmit {
-                    try? await Task.sleep(for: .milliseconds(320))
+                    try? await Task.sleep(for: .milliseconds(200))
                     _ = try? await runner.execute(.hotkey(keys: ["enter"]))
                 }
                 return pasteReceipt
@@ -1747,7 +2074,7 @@ public final class DiveSessionStore {
                 if !asciiFallback.isEmpty {
                     let typedReceipt = try await runner.execute(.typeText(text: asciiFallback + " ", strategy: .hidUnicode))
                     if shouldSubmit {
-                        try? await Task.sleep(for: .milliseconds(320))
+                        try? await Task.sleep(for: .milliseconds(200))
                         _ = try? await runner.execute(.hotkey(keys: ["enter"]))
                     }
                     return typedReceipt
@@ -1756,7 +2083,7 @@ public final class DiveSessionStore {
         }
         if shouldSubmit && !bodyText.isEmpty {
             let typedReceipt = try await runner.execute(.typeText(text: bodyText, strategy: strategy))
-            try? await Task.sleep(for: .milliseconds(320))
+            try? await Task.sleep(for: .milliseconds(200))
             _ = try? await runner.execute(.hotkey(keys: ["enter"]))
             return typedReceipt
         }

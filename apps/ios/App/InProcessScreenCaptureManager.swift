@@ -71,10 +71,15 @@ final class InProcessScreenCaptureManager: NSObject {
         SCContentSharingPicker.shared.isActive = false
     }
 
+    /// 硬件动作刚完成时立即重置采样节流窗口，确保下一帧画面零等待进入管线。
+    func resetSampleThrottle() {
+        processor.resetThrottle()
+    }
+
     private func startStream(with filter: SCContentFilter) {
         let config = SCStreamConfiguration()
-        config.width = 540
-        config.height = 1170
+        config.width = 460
+        config.height = 996
         config.capturesAudio = false
 
         let uploadEndpoint: URL? = store.cloudConfig.uploadFramesToCloud ? store.cloudConfig.endpoint : nil
@@ -181,19 +186,25 @@ extension InProcessScreenCaptureManager: SCStreamDelegate, SCStreamOutput {
     }
 }
 
-/// 隔离在采样队列上的 2fps 节流 + 帧差检测（兼容 YUV 420v/420f 与 BGRA）+ 540px CoreImage JPEG 压缩器。
+/// 隔离在采样队列上的 ~6fps 响应节流 + 帧差检测（兼容 YUV 420v/420f 与 BGRA）+ 460px CoreImage JPEG 压缩器。
 private final class FrameProcessor: @unchecked Sendable {
     private let lock = NSLock()
-    private var diffEngine = FrameDiffEngine()
+    private var diffEngine = FrameDiffEngine(changedRatioThreshold: 0.02)
     private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
     private let colorSpace = CGColorSpaceCreateDeviceRGB()
-    private let maxTargetWidth: CGFloat = 540
-    private let minIntervalSeconds: CFAbsoluteTime = 0.48 // ~2 fps
+    private let maxTargetWidth: CGFloat = 460
+    private let minIntervalSeconds: CFAbsoluteTime = 0.12 // ~8 fps，对齐 Mac 端节拍；静止帧由 FrameDiffEngine 跳过，零 JPEG 开销
     private var lastSampledAt: CFAbsoluteTime = 0
     private var uploadEndpoint: URL?
     private var activeEpoch: UInt64 = 0
     private var activeStreamID: ObjectIdentifier?
     private var isActive: Bool = false
+
+    func resetThrottle() {
+        lock.lock()
+        self.lastSampledAt = 0
+        lock.unlock()
+    }
 
     func activate(epoch: UInt64, streamID: ObjectIdentifier, uploadEndpoint: URL?) {
         lock.lock()
@@ -280,7 +291,7 @@ private final class FrameProcessor: @unchecked Sendable {
                 return Update(epoch: epoch, sent: false, width: width, height: height, jpegData: nil, frameHash: hash)
             }
 
-            guard let jpeg = encodeJPEG(from: pixelBuffer, width: width, height: height, quality: 0.65) else {
+            guard let jpeg = encodeJPEG(from: pixelBuffer, width: width, height: height, quality: 0.55) else {
                 return nil
             }
 
@@ -338,5 +349,7 @@ final class InProcessScreenCaptureManager: NSObject {
     func stopCapture() async {
         store.stopScreenShareSession()
     }
+
+    func resetSampleThrottle() {}
 }
 #endif

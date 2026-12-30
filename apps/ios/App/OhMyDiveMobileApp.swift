@@ -49,16 +49,23 @@ struct OhMyDiveMobileApp: App {
         session.onTraceEvent = { line in
             Self.appendSessionTrace(line)
         }
-        session.onBeforePlanCapture = { [weak session] in
+        session.setNetworkMetricsHandler { metrics in
+            Self.appendSessionTrace(metrics.logLine)
+        }
+        session.onBeforePlanCapture = { [weak session, weak capture] in
             guard let session,
                   session.screenMetrics.isBroadcasting,
                   session.autoHardwareStepCount == 0,
                   UIApplication.shared.applicationState == .active else {
                 return
             }
-            // 收起软件键盘并留出短暂窗口等待前台气泡与系统截帧同步落稳，避免自录动画触发误判换页
+            // 收起软件键盘并立即放开采样节流，260ms 极速落稳
             UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
-            try? await Task.sleep(for: .milliseconds(580))
+            capture?.resetSampleThrottle()
+            try? await Task.sleep(for: .milliseconds(260))
+        }
+        session.onAfterHardwareAction = { [weak capture] in
+            capture?.resetSampleThrottle()
         }
 
         _store = State(initialValue: session)
@@ -77,6 +84,7 @@ struct OhMyDiveMobileApp: App {
                     bleManager.bind(actuator: actuator)
                     await store.attachESP32Actuator(actuator)
                     bleManager.startScanning()
+                    Task { await store.prewarmAIPlannerConnection(force: true) }
 
                     // 监听设备方向变化，横竖屏旋转时立即失效旧校准防误点
                     UIDevice.current.beginGeneratingDeviceOrientationNotifications()
@@ -113,7 +121,11 @@ struct OhMyDiveMobileApp: App {
         }
     }
 
-    private static func appendSessionTrace(_ line: String) {
+    nonisolated private static let traceLogLock = NSLock()
+
+    nonisolated private static func appendSessionTrace(_ line: String) {
+        traceLogLock.lock()
+        defer { traceLogLock.unlock() }
         guard let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else { return }
         let fileURL = caches.appendingPathComponent("session_trace.log")
         let stamp = ISO8601DateFormatter().string(from: Date())

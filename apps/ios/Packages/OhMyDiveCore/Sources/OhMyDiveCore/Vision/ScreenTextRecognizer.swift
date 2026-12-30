@@ -75,8 +75,9 @@ public struct AppleVisionTextRecognizer: ScreenTextRecognizing {
     public static func recognize(cgImage: CGImage) -> [ScreenOCRLine] {
         let request = VNRecognizeTextRequest()
         request.recognitionLevel = .accurate
-        request.usesLanguageCorrection = true
-        request.recognitionLanguages = ["zh-Hans", "zh-Hant", "en-US"]
+        request.usesLanguageCorrection = false
+        request.minimumTextHeight = 0.015
+        request.recognitionLanguages = ["zh-Hans", "en-US"]
 
         let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
         do {
