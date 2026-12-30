@@ -12,7 +12,6 @@ public struct DiveHomeView<ScreenShareAccessory: View>: View {
     private let screenShareAccessory: () -> ScreenShareAccessory
 
     @State private var draftPrompt: String = ""
-    @State private var pulseSonar: Bool = false
 
     public init(
         store: DiveSessionStore,
@@ -51,11 +50,6 @@ public struct DiveHomeView<ScreenShareAccessory: View>: View {
             }
 
             floatingComposerBar
-        }
-        .onAppear {
-            withAnimation(.easeInOut(duration: 2.2).repeatForever(autoreverses: true)) {
-                pulseSonar = true
-            }
         }
     }
 
@@ -148,14 +142,14 @@ public struct DiveHomeView<ScreenShareAccessory: View>: View {
             RoundedRectangle(cornerRadius: 26, style: .continuous)
                 .fill(DiveTheme.heroGradient)
 
-            // Subtle sonar rings in backdrop
+            // Subtle static sonar rings in backdrop (avoid 120Hz layout thrash & self-capture frame diff loops)
             Circle()
                 .stroke(.white.opacity(0.14), lineWidth: 1)
-                .frame(width: pulseSonar ? 190 : 140, height: pulseSonar ? 190 : 140)
+                .frame(width: 170, height: 170)
                 .offset(x: 110, y: -36)
             Circle()
                 .stroke(.white.opacity(0.08), lineWidth: 1)
-                .frame(width: pulseSonar ? 260 : 210, height: pulseSonar ? 260 : 210)
+                .frame(width: 240, height: 240)
                 .offset(x: 110, y: -36)
 
             VStack(alignment: .leading, spacing: 14) {
@@ -163,9 +157,8 @@ public struct DiveHomeView<ScreenShareAccessory: View>: View {
                     ZStack {
                         if store.screenMetrics.isBroadcasting {
                             Circle()
-                                .fill(DiveTheme.aquaGlow.opacity(0.32))
-                                .frame(width: 66, height: 66)
-                                .scaleEffect(pulseSonar ? 1.15 : 0.92)
+                                .fill(DiveTheme.aquaGlow.opacity(0.28))
+                                .frame(width: 64, height: 64)
                         }
                         if let frameImage = Self.decodePreviewImage(store.latestFrameJPEG) {
                             frameImage

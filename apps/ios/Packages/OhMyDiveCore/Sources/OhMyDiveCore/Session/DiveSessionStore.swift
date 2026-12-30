@@ -351,9 +351,11 @@ public final class DiveSessionStore {
     private var forceApprovalNextStep: Bool = false
     private var isHydrating: Bool = true
     private var activeOCRTask: Task<Void, Never>?
+    private var pendingOCRRequest: (jpeg: Data, epoch: UInt64, frameSeq: UInt64)?
     private var syntheticStepHashCounter: UInt64 = 1
 
     private func clearScreenObservationCache(cancelHardwareApproval: Bool = false) {
+        pendingOCRRequest = nil
         activeOCRTask?.cancel()
         activeOCRTask = nil
         latestFrameJPEG = nil
@@ -620,6 +622,15 @@ public final class DiveSessionStore {
                 statusBanner = "StopWatch 当前处于物理急停锁定状态，请按蓝色 B 键或点击解除急停"
             } else if st.needsAssistiveTouchHint {
                 statusBanner = "StopWatch 已连上，请在 iPhone「设置 → 辅助功能 → 触控 → 辅助触控」开启开关以启用 0x0D 绝对触控。"
+            } else if st.isReadyForHIDInput,
+                      let currentBanner = statusBanner,
+                      currentBanner.contains("蓝牙连接已断开")
+                        || currentBanner.contains("正在扫描")
+                        || currentBanner.contains("握手超时")
+                        || currentBanner.contains("急停") {
+                statusBanner = calibration.passed
+                    ? "OhMyDive Click 已连接就绪"
+                    : "OhMyDive Click 已重新连接，请确认屏幕校准后启用物理控制"
             }
 
         case let .physicalEmergencyStop(source):
@@ -760,13 +771,12 @@ public final class DiveSessionStore {
                 latestFrameHash = frameHash
             }
             if let jpegData, !jpegData.isEmpty {
-                // 新帧到达后立即作废上一帧的 OCR 缓存，确保在当前帧 OCR 完成前不会把旧文字混入新图
-                activeOCRTask?.cancel()
-                activeOCRTask = nil
+                // 新帧到达后立即作废上一帧的 OCR 缓存，确保在当前帧 OCR 完成前不会把旧文字混入新图；
+                // 使用单飞合并队列避免高频刷新反复取消在途 Vision 任务导致 OCR 长期饥饿
                 latestScreenText = []
                 latestOCRObservationSequence = nil
                 latestFrameJPEG = jpegData
-                triggerOnDeviceOCR(for: jpegData, epoch: screenShareEpoch, frameSeq: observationSequence)
+                scheduleOnDeviceOCR(for: jpegData, epoch: screenShareEpoch, frameSeq: observationSequence)
             }
         } else {
             screenMetrics.framesSkippedStatic += 1
@@ -782,22 +792,40 @@ public final class DiveSessionStore {
         latestOCRObservationSequence = ordered.isEmpty ? nil : observationSequence
     }
 
-    private func triggerOnDeviceOCR(for jpegData: Data, epoch: UInt64, frameSeq: UInt64) {
-        activeOCRTask?.cancel()
+    private func scheduleOnDeviceOCR(for jpegData: Data, epoch: UInt64, frameSeq: UInt64) {
+        if activeOCRTask != nil {
+            pendingOCRRequest = (jpegData, epoch, frameSeq)
+            return
+        }
+        startOnDeviceOCRTask(jpegData: jpegData, epoch: epoch, frameSeq: frameSeq)
+    }
+
+    private func startOnDeviceOCRTask(jpegData: Data, epoch: UInt64, frameSeq: UInt64) {
         let recognizer = textRecognizer
         activeOCRTask = Task { [weak self] in
             let recognized = await recognizer.recognizeText(inJPEG: jpegData)
             await MainActor.run {
                 guard let self else { return }
+                self.activeOCRTask = nil
                 guard !Task.isCancelled else { return }
                 // 停止共享、切换采集源或已到达新帧时，丢弃旧帧 OCR 回调，防止旧页文字回灌
-                guard self.screenShareEpoch == epoch,
-                      self.latestFrameJPEG != nil,
-                      self.observationSequence == frameSeq else {
-                    return
+                if self.screenShareEpoch == epoch,
+                   self.latestFrameJPEG != nil,
+                   self.observationSequence == frameSeq {
+                    self.updateScreenOCR(recognized, forObservationSequence: frameSeq)
                 }
-                self.activeOCRTask = nil
-                self.updateScreenOCR(recognized, forObservationSequence: frameSeq)
+                if let next = self.pendingOCRRequest {
+                    self.pendingOCRRequest = nil
+                    if self.screenShareEpoch == next.epoch,
+                       self.latestFrameJPEG != nil,
+                       self.observationSequence == next.frameSeq {
+                        self.startOnDeviceOCRTask(
+                            jpegData: next.jpeg,
+                            epoch: next.epoch,
+                            frameSeq: next.frameSeq
+                        )
+                    }
+                }
             }
         }
     }

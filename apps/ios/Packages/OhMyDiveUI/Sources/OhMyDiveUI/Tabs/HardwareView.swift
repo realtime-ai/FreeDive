@@ -8,7 +8,6 @@ public struct HardwareView: View {
     @State private var ripple1Opacity: Double = 0.0
     @State private var ripple2Scale: CGFloat = 0.35
     @State private var ripple2Opacity: Double = 0.0
-    @State private var dialPulse: Bool = false
 
     public init(store: DiveSessionStore, onLaunchDemoTask: ((String) -> Void)? = nil) {
         self.store = store
@@ -34,11 +33,6 @@ public struct HardwareView: View {
             .padding(.horizontal, 16)
             .padding(.top, 4)
             .padding(.bottom, 22)
-        }
-        .onAppear {
-            withAnimation(.easeInOut(duration: 2.0).repeatForever(autoreverses: true)) {
-                dialPulse = true
-            }
         }
     }
 
@@ -90,7 +84,7 @@ public struct HardwareView: View {
             // Realistic round M5Stack StopWatch render with Yellow Button A & Blue Button B
             ZStack {
                 Circle()
-                    .fill(ringColor.opacity(dialPulse ? 0.28 : 0.14))
+                    .fill(ringColor.opacity(0.22))
                     .frame(width: 176, height: 176)
                     .blur(radius: 18)
 

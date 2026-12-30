@@ -945,4 +945,81 @@ struct OhMyDiveComprehensiveTests {
         store.consumePendingScreenShareAfterConsent()
         #expect(startCalls == 1)
     }
+
+    @Test("Real-device fix: 蓝牙断连后重连就绪自动清除过期的断连提示条")
+    @MainActor
+    func bleReconnectClearsStaleDisconnectBanner() async throws {
+        actor ReconnectMockTransport: ESP32ByteTransport {
+            nonisolated let channelName: String = "ble-gatt-sim"
+            var isLinkConnected: Bool = true
+            var maxWriteChunkBytes: Int = 180
+            weak var actuator: ESP32TransportActuator?
+            func bind(_ actuator: ESP32TransportActuator) { self.actuator = actuator }
+            func writeChunk(_ data: Data) async throws {
+                let text = String(decoding: data, as: UTF8.self)
+                if text.contains("\"t\":\"status\""), let actuator {
+                    let reply = "{\"t\":\"status\",\"product\":\"OhMyDive-Click\",\"hw\":\"M5StopWatch\",\"ble_connected\":true,\"ble_encrypted\":true,\"hid_ready\":true,\"sub_touch\":true,\"sub_kbd\":true,\"sub_consumer\":true,\"sub_mouse\":true,\"gatt_sub\":true,\"emergency_stopped\":false,\"wifi\":false,\"battery\":97,\"actions\":1,\"heap\":100000}\n"
+                    await actuator.handleIncomingBytes(Data(reply.utf8))
+                }
+            }
+        }
+
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ohmydive-ble-banner-\(UUID().uuidString)")
+        let store = DiveSessionStore(bridge: AppGroupBridge(directory: dir))
+        let transport = ReconnectMockTransport()
+        let esp32 = ESP32TransportActuator(transport: transport)
+        await transport.bind(esp32)
+        await store.attachESP32Actuator(esp32)
+
+        // 先模拟一次断连 -> 显示过期断连横幅
+        await esp32.handleDisconnect()
+        try await Task.sleep(for: .milliseconds(30))
+        #expect(store.statusBanner?.contains("蓝牙连接已断开") == true)
+
+        // 重新连上并握手成功 -> 自动刷新为已重连待校准提示，不再残留「已断开」
+        _ = try await esp32.handleConnectedAndSubscribed()
+        try await Task.sleep(for: .milliseconds(30))
+        #expect(store.blePhase == .connected)
+        #expect(store.statusBanner?.contains("蓝牙连接已断开") == false)
+        #expect(store.statusBanner?.contains("已重新连接") == true)
+    }
+
+    @Test("Real-device fix: 连续快帧到达时单飞合并 OCR 不饥饿且绝不回灌旧帧文字")
+    @MainActor
+    func coalescingOCRCompletesLatestFrameWithoutStarvation() async throws {
+        final class CountingSlowOCR: ScreenTextRecognizing, @unchecked Sendable {
+            private let lock = NSLock()
+            var callCount = 0
+            func recognizeText(inJPEG jpegData: Data) async -> [ScreenOCRLine] {
+                let n: Int = {
+                    lock.lock()
+                    defer { lock.unlock() }
+                    callCount += 1
+                    return callCount
+                }()
+                try? await Task.sleep(for: .milliseconds(40))
+                let tag = jpegData.first ?? 0
+                return [ScreenOCRLine(text: "Frame-\(tag)-Call-\(n)", box: ScreenNormRect(x: 0.4, y: 0.4, width: 0.2, height: 0.05))]
+            }
+        }
+
+        let ocr = CountingSlowOCR()
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ohmydive-ocr-coalesce-\(UUID().uuidString)")
+        let store = DiveSessionStore(bridge: AppGroupBridge(directory: dir), textRecognizer: ocr)
+        let epoch = store.beginScreenShareEpoch()
+        store.startScreenShareSession()
+
+        // 连续快速推入 3 帧（间隔远小于 OCR 耗时 40ms）
+        store.recordCapturedFrame(sent: true, width: 540, height: 1170, jpegData: Data([1]), frameHash: 1, shareEpoch: epoch)
+        try await Task.sleep(for: .milliseconds(10))
+        store.recordCapturedFrame(sent: true, width: 540, height: 1170, jpegData: Data([2]), frameHash: 2, shareEpoch: epoch)
+        try await Task.sleep(for: .milliseconds(10))
+        store.recordCapturedFrame(sent: true, width: 540, height: 1170, jpegData: Data([3]), frameHash: 3, shareEpoch: epoch)
+
+        // 等待两轮单飞合并完成（第 1 帧完成后直接识别最新第 3 帧，跳过中间已过期的第 2 帧）
+        try await Task.sleep(for: .milliseconds(160))
+        #expect(ocr.callCount == 2)
+        #expect(store.latestScreenText.first?.text == "Frame-3-Call-2")
+        #expect(store.activeFrameScreenText.first?.text == "Frame-3-Call-2")
+    }
 }
