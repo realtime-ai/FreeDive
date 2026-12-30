@@ -17,6 +17,8 @@ final class VoiceInputManager {
     private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
     private var recognitionTask: SFSpeechRecognitionTask?
     private var isRunning: Bool = false
+    private var isStarting: Bool = false
+    private var sessionToken: UInt64 = 0
 
     init(store: DiveSessionStore) {
         self.store = store
@@ -24,23 +26,35 @@ final class VoiceInputManager {
     }
 
     func startListening() {
-        guard !isRunning else { return }
+        guard !isRunning, !isStarting else { return }
+        isStarting = true
+        sessionToken &+= 1
+        let startToken = sessionToken
         Task { @MainActor in
+            defer {
+                if self.sessionToken == startToken {
+                    self.isStarting = false
+                }
+            }
             let micGranted = await requestMicrophonePermission()
+            guard self.sessionToken == startToken, self.store.isVoiceListening else { return }
             guard micGranted else {
                 store.reportVoiceError("未获得麦克风权限，请在系统设置中为 OhMyDive 开启麦克风。")
                 return
             }
             let speechStatus = await requestSpeechPermission()
+            guard self.sessionToken == startToken, self.store.isVoiceListening else { return }
             guard speechStatus == .authorized else {
                 store.reportVoiceError("未获得语音识别权限，请在系统设置中开启语音识别。")
                 return
             }
-            beginAudioSessionAndRecognition()
+            beginAudioSessionAndRecognition(token: startToken)
         }
     }
 
     func stopListening() {
+        sessionToken &+= 1
+        isStarting = false
         guard isRunning else { return }
         isRunning = false
         audioEngine.stop()
@@ -52,7 +66,7 @@ final class VoiceInputManager {
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
     }
 
-    private func beginAudioSessionAndRecognition() {
+    private func beginAudioSessionAndRecognition(token: UInt64) {
         guard let recognizer, recognizer.isAvailable else {
             store.reportVoiceError("当前系统语音识别暂不可用，请稍后重试或改用文字输入。")
             return
@@ -76,10 +90,7 @@ final class VoiceInputManager {
 
         let inputNode = audioEngine.inputNode
         let format = inputNode.outputFormat(forBus: 0)
-        inputNode.removeTap(onBus: 0)
-        inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in
-            request.append(buffer)
-        }
+        Self.installAudioTap(on: inputNode, format: format, request: request)
         do {
             audioEngine.prepare()
             try audioEngine.start()
@@ -92,27 +103,55 @@ final class VoiceInputManager {
             return
         }
 
-        recognitionTask = recognizer.recognitionTask(with: request) { [weak self] result, error in
+        recognitionTask = Self.startRecognitionTask(
+            recognizer: recognizer,
+            request: request
+        ) { [weak self] transcript, isFinal, errorMessage in
             Task { @MainActor [weak self] in
-                guard let self else { return }
-                if let result {
-                    let transcript = result.bestTranscription.formattedString
-                    if result.isFinal {
+                guard let self, self.isRunning, self.sessionToken == token else { return }
+                if let transcript {
+                    if isFinal {
                         self.stopListening()
                         await self.store.commitVoiceTranscript(transcript)
                     } else {
                         await self.store.handleVoicePartialTranscript(transcript)
                     }
                 }
-                if let error, self.isRunning {
+                if let errorMessage, self.isRunning, self.sessionToken == token {
                     self.stopListening()
-                    self.store.reportVoiceError("语音识别中断：\(error.localizedDescription)")
+                    self.store.reportVoiceError("语音识别中断：\(errorMessage)")
                 }
             }
         }
     }
 
-    private func requestMicrophonePermission() async -> Bool {
+    /// 必须在 `nonisolated` 上下文中创建音频采集闭包，避免 Swift 6 在 CoreAudio 实时 IO 线程上断言 `@MainActor` 导致 `SIGTRAP` 崩溃。
+    private nonisolated static func installAudioTap(
+        on inputNode: AVAudioInputNode,
+        format: AVAudioFormat,
+        request: SFSpeechAudioBufferRecognitionRequest
+    ) {
+        inputNode.removeTap(onBus: 0)
+        inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in
+            request.append(buffer)
+        }
+    }
+
+    /// 必须在 `nonisolated` 上下文中创建语音识别回调，避免 Swift 6 在 Speech XPC 后台队列上断言 `@MainActor` 导致崩溃。
+    private nonisolated static func startRecognitionTask(
+        recognizer: SFSpeechRecognizer,
+        request: SFSpeechAudioBufferRecognitionRequest,
+        onEvent: @escaping @Sendable (_ transcript: String?, _ isFinal: Bool, _ errorMessage: String?) -> Void
+    ) -> SFSpeechRecognitionTask {
+        recognizer.recognitionTask(with: request) { result, error in
+            let transcript = result?.bestTranscription.formattedString
+            let isFinal = result?.isFinal ?? false
+            let errorMessage = error?.localizedDescription
+            onEvent(transcript, isFinal, errorMessage)
+        }
+    }
+
+    private nonisolated func requestMicrophonePermission() async -> Bool {
         await withCheckedContinuation { continuation in
             AVAudioApplication.requestRecordPermission { granted in
                 continuation.resume(returning: granted)
@@ -120,7 +159,7 @@ final class VoiceInputManager {
         }
     }
 
-    private func requestSpeechPermission() async -> SFSpeechRecognizerAuthorizationStatus {
+    private nonisolated func requestSpeechPermission() async -> SFSpeechRecognizerAuthorizationStatus {
         await withCheckedContinuation { continuation in
             SFSpeechRecognizer.requestAuthorization { status in
                 continuation.resume(returning: status)

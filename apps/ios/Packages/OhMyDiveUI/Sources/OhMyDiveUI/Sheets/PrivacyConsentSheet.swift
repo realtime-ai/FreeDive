@@ -64,7 +64,7 @@ public struct PrivacyConsentSheet: View {
                         .buttonStyle(TactileScaleButtonStyle())
 
                         Button {
-                            store.acceptPrivacyConsentAndStartShare()
+                            store.acceptPrivacyConsentAndStartShare(deferNativeStart: true)
                         } label: {
                             Text("同意并开启看屏")
                                 .font(.system(size: 13.5, weight: .bold))

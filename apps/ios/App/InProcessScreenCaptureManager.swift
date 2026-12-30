@@ -4,11 +4,12 @@ import CoreMedia
 import CoreVideo
 import Foundation
 import ImageIO
+import OSLog
 import OhMyDiveCore
 import UniformTypeIdentifiers
 
 #if os(iOS) && canImport(ScreenCaptureKit)
-import ScreenCaptureKit
+@preconcurrency import ScreenCaptureKit
 
 /// iOS 27+ 主 App 进程内 ScreenCaptureKit 截帧管理器：
 /// 彻底移除 ReplayKit BroadcastExtension，主 App 直接通过 SCContentSharingPicker + SCStream
@@ -17,29 +18,45 @@ import ScreenCaptureKit
 /// 同步回传主会话供端侧 Vision OCR 与 AI 规划使用。
 @MainActor
 final class InProcessScreenCaptureManager: NSObject {
+    private static let logger = Logger(subsystem: "cc.dot.ohmydive.app", category: "ScreenCapture")
     private let store: DiveSessionStore
     private let sampleQueue = DispatchQueue(label: "cc.dot.ohmydive.screencapture", qos: .userInitiated)
     private let processor = FrameProcessor()
     private var stream: SCStream?
+    private var observerRegistered: Bool = false
 
     init(store: DiveSessionStore) {
         self.store = store
         super.init()
+        let picker = SCContentSharingPicker.shared
+        picker.add(self)
+        observerRegistered = true
     }
 
     func presentSystemPicker() {
         let picker = SCContentSharingPicker.shared
-        guard picker.isAvailable else {
-            store.statusBanner = "当前环境暂不支持系统屏幕共享选择器，请使用真机 iOS 27+ 或开启 Demo 模式。"
+        let available = picker.isAvailable
+        Self.logger.notice("presentSystemPicker called; isAvailable=\(available, privacy: .public) isActive=\(picker.isActive, privacy: .public)")
+        guard available else {
+            store.statusBanner = "系统当前不允许拉起屏幕共享选择器（可能正在隔空播放或被系统限制），请检查后重试。"
             return
         }
         var config = SCContentSharingPickerConfiguration()
         config.showsMicrophoneControl = false
         config.showsCameraControl = false
         picker.defaultConfiguration = config
+        if !observerRegistered {
+            picker.add(self)
+            observerRegistered = true
+        }
         picker.isActive = true
-        picker.add(self)
-        picker.present()
+        store.statusBanner = "正在拉起系统屏幕共享选择器，请在系统弹窗中确认开始共享…"
+        // 延后一个 runloop 周期调用 present()，避免与刚设置的 isActive/UIKit 转场竞争导致系统弹窗被吞
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(80))
+            Self.logger.notice("Invoking SCContentSharingPicker.shared.present()")
+            picker.present()
+        }
     }
 
     func stopCapture() async {
@@ -51,7 +68,6 @@ final class InProcessScreenCaptureManager: NSObject {
         stream = nil
         store.stopScreenShareSession()
         try? await activeStream.stopCapture()
-        SCContentSharingPicker.shared.remove(self)
         SCContentSharingPicker.shared.isActive = false
     }
 
@@ -62,7 +78,10 @@ final class InProcessScreenCaptureManager: NSObject {
         config.capturesAudio = false
 
         let uploadEndpoint: URL? = store.cloudConfig.uploadFramesToCloud ? store.cloudConfig.endpoint : nil
+        // 先递增会话代次并开启广播接收态，再调用 startCapture()，避免首帧在 startCapture() 返回前到达而被静默丢弃或被后置清零
         let epoch = store.beginScreenShareEpoch()
+        store.startScreenShareSession()
+        store.statusBanner = "已选择共享画面，正在启动 ScreenCaptureKit 采集…"
 
         let newStream = SCStream(filter: filter, configuration: config, delegate: self)
         let streamID = ObjectIdentifier(newStream)
@@ -70,39 +89,46 @@ final class InProcessScreenCaptureManager: NSObject {
         do {
             try newStream.addStreamOutput(self, type: .screen, sampleHandlerQueue: sampleQueue)
             self.stream = newStream
+            Self.logger.notice("Starting SCStream capture epoch=\(epoch, privacy: .public) style=\(filter.style.rawValue, privacy: .public)")
             Task {
                 do {
                     try await newStream.startCapture()
                     await MainActor.run {
                         guard self.stream === newStream, self.store.screenShareEpoch == epoch else { return }
-                        self.store.startScreenShareSession()
+                        Self.logger.notice("SCStream.startCapture succeeded epoch=\(epoch, privacy: .public)")
+                        self.store.statusBanner = "已开启 ScreenCaptureKit 进程内看屏"
                     }
                 } catch {
                     await MainActor.run {
+                        Self.logger.error("SCStream.startCapture failed: \(error.localizedDescription, privacy: .public)")
                         guard self.stream === newStream else { return }
                         self.processor.invalidate()
                         self.stream = nil
-                        self.store.statusBanner = "启动 ScreenCaptureKit 失败：\(error.localizedDescription)"
                         self.store.stopScreenShareSession()
+                        self.store.statusBanner = "启动 ScreenCaptureKit 失败：\(error.localizedDescription)"
                     }
                 }
             }
         } catch {
+            Self.logger.error("SCStream.addStreamOutput failed: \(error.localizedDescription, privacy: .public)")
             processor.invalidate()
+            store.stopScreenShareSession()
             store.statusBanner = "配置 ScreenCaptureKit 输出失败：\(error.localizedDescription)"
         }
     }
 }
 
-extension InProcessScreenCaptureManager: @preconcurrency SCContentSharingPickerObserver {
-    func contentSharingPicker(_ picker: SCContentSharingPicker, didCancelFor stream: SCStream?) {
+extension InProcessScreenCaptureManager: SCContentSharingPickerObserver {
+    nonisolated func contentSharingPicker(_ picker: SCContentSharingPicker, didCancelFor stream: SCStream?) {
         Task { @MainActor in
+            Self.logger.notice("SCContentSharingPicker didCancelFor stream")
             store.statusBanner = "已取消屏幕共享选择"
         }
     }
 
-    func contentSharingPicker(_ picker: SCContentSharingPicker, didUpdateWith filter: SCContentFilter, for stream: SCStream?) {
+    nonisolated func contentSharingPicker(_ picker: SCContentSharingPicker, didUpdateWith filter: SCContentFilter, for stream: SCStream?) {
         Task { @MainActor in
+            Self.logger.notice("SCContentSharingPicker didUpdateWith filter style=\(filter.style.rawValue, privacy: .public)")
             if let activeStream = self.stream {
                 self.processor.invalidate()
                 self.stream = nil
@@ -114,17 +140,19 @@ extension InProcessScreenCaptureManager: @preconcurrency SCContentSharingPickerO
         }
     }
 
-    func contentSharingPickerStartDidFailWithError(_ error: any Error) {
+    nonisolated func contentSharingPickerStartDidFailWithError(_ error: any Error) {
         Task { @MainActor in
+            Self.logger.error("SCContentSharingPicker startDidFailWithError: \(error.localizedDescription, privacy: .public)")
             store.statusBanner = "屏幕共享选择器拉起失败：\(error.localizedDescription)"
         }
     }
 }
 
-extension InProcessScreenCaptureManager: @preconcurrency SCStreamDelegate, SCStreamOutput {
-    func stream(_ stream: SCStream, didStopWithError error: any Error) {
+extension InProcessScreenCaptureManager: SCStreamDelegate, SCStreamOutput {
+    nonisolated func stream(_ stream: SCStream, didStopWithError error: any Error) {
         let stoppedID = ObjectIdentifier(stream)
         Task { @MainActor in
+            Self.logger.error("SCStream didStopWithError: \(error.localizedDescription, privacy: .public)")
             // 仅处理当前活跃流的停止回调，忽略已被替换旧流的晚到事件
             guard let active = self.stream, ObjectIdentifier(active) == stoppedID else { return }
             self.processor.invalidate()
@@ -197,6 +225,9 @@ private final class FrameProcessor: @unchecked Sendable {
     }
 
     func process(sampleBuffer: CMSampleBuffer, streamID: ObjectIdentifier) -> Update? {
+        // 先检查是否包含真实像素帧，避免 .idle/.started 空元数据帧占用节流窗口导致随后的首帧被丢弃
+        guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return nil }
+
         let now = CFAbsoluteTimeGetCurrent()
         lock.lock()
         guard isActive, activeStreamID == streamID else {
@@ -213,7 +244,6 @@ private final class FrameProcessor: @unchecked Sendable {
         lock.unlock()
 
         return autoreleasepool {
-            guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return nil }
             CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
             defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
 

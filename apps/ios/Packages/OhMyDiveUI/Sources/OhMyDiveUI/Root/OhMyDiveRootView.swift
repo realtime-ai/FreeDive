@@ -93,7 +93,9 @@ public struct OhMyDiveRootView<ScreenShareAccessory: View>: View {
         .environment(\.colorScheme, store.darkThemePreferred ? .dark : .light)
         .preferredColorScheme(store.darkThemePreferred ? .dark : .light)
         .tint(DiveTheme.luminousCyan)
-        .sheet(isPresented: $store.showPrivacyConsentSheet) {
+        .sheet(isPresented: $store.showPrivacyConsentSheet, onDismiss: {
+            store.consumePendingScreenShareAfterConsent()
+        }) {
             PrivacyConsentSheet(store: store)
                 .preferredColorScheme(store.darkThemePreferred ? .dark : .light)
                 .presentationDetents([.medium, .large])

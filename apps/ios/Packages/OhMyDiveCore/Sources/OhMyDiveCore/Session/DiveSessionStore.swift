@@ -218,6 +218,7 @@ public final class DiveSessionStore {
         didSet { persistPreferencesIfReady() }
     }
     public var showPrivacyConsentSheet: Bool = false
+    public private(set) var pendingNativeScreenShareAfterConsent: Bool = false
     public var showSettingsSheet: Bool = false
 
     /// 供 iOS 27+ 主 App 注入原生能力回调（ScreenCaptureKit / CoreBluetooth / Speech / ActivityKit）；
@@ -688,9 +689,25 @@ public final class DiveSessionStore {
         return true
     }
 
-    public func acceptPrivacyConsentAndStartShare() {
+    public func acceptPrivacyConsentAndStartShare(deferNativeStart: Bool = false) {
         hasAcceptedScreenPrivacyConsent = true
         showPrivacyConsentSheet = false
+        if deferNativeStart {
+            pendingNativeScreenShareAfterConsent = true
+            return
+        }
+        pendingNativeScreenShareAfterConsent = false
+        if let onRequestNativeScreenShareStart {
+            onRequestNativeScreenShareStart()
+        } else {
+            startScreenShareSession()
+        }
+    }
+
+    /// 在隐私说明 Sheet 完整退场后（`onDismiss`）再拉起系统屏幕共享选择器，避免与 SwiftUI Sheet 退场动画冲突导致系统弹窗被吞。
+    public func consumePendingScreenShareAfterConsent() {
+        guard pendingNativeScreenShareAfterConsent else { return }
+        pendingNativeScreenShareAfterConsent = false
         if let onRequestNativeScreenShareStart {
             onRequestNativeScreenShareStart()
         } else {

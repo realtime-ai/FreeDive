@@ -915,4 +915,34 @@ struct OhMyDiveComprehensiveTests {
         #expect(input?.screenLines.isEmpty == true)
         #expect(store.latestScreenText.isEmpty)
     }
+
+    @Test("Real-device fix: 隐私弹窗延迟拉起屏幕共享选择器，等待 Sheet 退场 onDismiss 后仅触发一次")
+    @MainActor
+    func deferredScreenShareAfterPrivacySheetDismissal() {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ohmydive-defer-\(UUID().uuidString)")
+        let store = DiveSessionStore(bridge: AppGroupBridge(directory: dir))
+        var startCalls = 0
+        store.onRequestNativeScreenShareStart = {
+            startCalls += 1
+        }
+
+        // 首次点击开启 -> 弹出隐私说明 Sheet，不直接拉系统选择器
+        #expect(store.requestStartScreenShare() == false)
+        #expect(store.showPrivacyConsentSheet == true)
+        #expect(startCalls == 0)
+
+        // 用户点同意并开启看屏（延迟拉起）-> 先关 Sheet，不立即同步撞退场动画
+        store.acceptPrivacyConsentAndStartShare(deferNativeStart: true)
+        #expect(store.hasAcceptedScreenPrivacyConsent == true)
+        #expect(store.showPrivacyConsentSheet == false)
+        #expect(store.pendingNativeScreenShareAfterConsent == true)
+        #expect(startCalls == 0)
+
+        // Sheet onDismiss 回调到达 -> 触发且仅触发一次系统选择器
+        store.consumePendingScreenShareAfterConsent()
+        #expect(store.pendingNativeScreenShareAfterConsent == false)
+        #expect(startCalls == 1)
+        store.consumePendingScreenShareAfterConsent()
+        #expect(startCalls == 1)
+    }
 }
