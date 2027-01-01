@@ -2,7 +2,17 @@ import AppKit
 import Carbon.HIToolbox
 
 final class FloatingPanel: NSPanel {
+    /// Optional live constraint applied when macOS moves the panel via `isMovableByWindowBackground`.
+    var frameConstrainer: ((NSRect) -> NSRect)?
+
     override var canBecomeKey: Bool { true }
+
+    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
+        if let frameConstrainer {
+            return frameConstrainer(frameRect)
+        }
+        return frameRect
+    }
 }
 
 /// Register just the shortcut, without tapping other keyboard events.

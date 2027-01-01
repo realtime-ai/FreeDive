@@ -7,6 +7,7 @@ struct CommandPanel: View {
     @ObservedObject private var phone: PhoneSession
     @ObservedObject private var voiceModel: Conversation
     @ObservedObject private var hotwords = HotwordStore.shared
+    let dragController: PanelDragController
     let resize: (CGSize) -> Void
     @FocusState private var inputFocused: Bool
     @FocusState private var followUpFocused: Bool
@@ -14,11 +15,18 @@ struct CommandPanel: View {
     @State private var showHotwordsPopover = false
     @State private var apiKeyDraft = ""
     @State private var apiKeyFeedback: String?
+    @State private var compactIslandHovering = false
 
-    init(session: SkyDiveSession, resize: @escaping (CGSize) -> Void) {
+    @MainActor
+    init(
+        session: SkyDiveSession,
+        dragController: PanelDragController? = nil,
+        resize: @escaping (CGSize) -> Void
+    ) {
         self.session = session
         self._phone = ObservedObject(wrappedValue: session.phone)
         self._voiceModel = ObservedObject(wrappedValue: session.voice.model)
+        self.dragController = dragController ?? PanelDragController()
         self.resize = resize
     }
 
@@ -49,7 +57,7 @@ struct CommandPanel: View {
     }
 
     private var compactIslandWidth: CGFloat {
-        (showVoiceInCompactIsland && (!compactVoiceCaption.isEmpty || session.isWorking)) ? 364 : 276
+        (showVoiceInCompactIsland && (!compactVoiceCaption.isEmpty || session.isWorking)) ? 374 : 286
     }
 
     private var voiceBannerText: String? {
@@ -59,7 +67,7 @@ struct CommandPanel: View {
     }
 
     private var baseSize: CGSize {
-        if isCompactResultCapsule { return CGSize(width: 444, height: 52) }
+        if isCompactResultCapsule { return CGSize(width: 456, height: 52) }
         if session.compact { return CGSize(width: compactIslandWidth, height: 44) }
         if session.showSettings { return CGSize(width: 560, height: 668) }
         let voiceBannerExtra: CGFloat = (voiceBannerText != nil) ? 54 : 0
@@ -109,6 +117,9 @@ struct CommandPanel: View {
                 .padding(.vertical, 18)
                 .background(PanelBackground())
                 .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
+                .overlay(alignment: .top) {
+                    PanelTopGrabBar(dragController: dragController)
+                }
                 .overlay(
                     RoundedRectangle(cornerRadius: 24, style: .continuous)
                         .strokeBorder(
@@ -220,10 +231,11 @@ struct CommandPanel: View {
                     phase: st.phase,
                     message: st.message,
                     subtitle: compactResultSubtitle,
+                    dragController: dragController,
                     onExpand: { session.expandCompactResult() },
                     onDismiss: { session.dismissCompactResult(resetState: true) }
                 )
-                .onHover { session.setCompactResultHovering($0) }
+                .onHover { session.setCompactResultHovering($0 || dragController.isDragging) }
             } else {
                 let voiceCaption = compactVoiceCaption
                 let showVoiceInIsland = showVoiceInCompactIsland
@@ -248,40 +260,49 @@ struct CommandPanel: View {
                 let islandWidth = compactIslandWidth
 
                 HStack(spacing: 9) {
-                    Button { session.expandCompactResult() } label: {
-                        HStack(spacing: 8) {
-                            logoBadge
-                                .frame(width: 24, height: 24)
-                                .scaleEffect(0.8)
-                            if showVoiceInIsland {
-                                Circle()
-                                    .fill(voiceModel.muted ? Color.orange : Color.green)
-                                    .frame(width: 7, height: 7)
-                            }
-                            Text(islandPrimaryText)
-                                .font(.system(size: 13.5, weight: .semibold))
-                                .lineLimit(1)
-                                .truncationMode(.head)
-                            if showVoiceInIsland && !voiceModel.speculativeStatus.isEmpty {
-                                Text(voiceModel.speculativeStatus)
-                                    .font(.system(size: 10, weight: .semibold))
-                                    .padding(.horizontal, 5).padding(.vertical, 2)
-                                    .background(brandCyan.opacity(0.22), in: Capsule())
-                                    .foregroundStyle(brandCyan)
-                            }
-                            Spacer(minLength: 4)
-                            if session.isWorking || session.inCall {
-                                Image(systemName: "chevron.down")
-                                    .font(.system(size: 11, weight: .semibold))
-                            } else {
-                                Text(session.shortcutRegistered ? "⌥⇧Space" : "展开")
-                                    .font(.system(size: 11.5, weight: .medium))
-                                    .opacity(0.78)
-                            }
+                    HStack(spacing: 8) {
+                        CompactDragGrip(highlighted: compactIslandHovering)
+                        logoBadge
+                            .frame(width: 24, height: 24)
+                            .scaleEffect(0.8)
+                        if showVoiceInIsland {
+                            Circle()
+                                .fill(voiceModel.muted ? Color.orange : Color.green)
+                                .frame(width: 7, height: 7)
                         }
-                        .contentShape(Rectangle())
+                        Text(islandPrimaryText)
+                            .font(.system(size: 13.5, weight: .semibold))
+                            .lineLimit(1)
+                            .truncationMode(.head)
+                        if showVoiceInIsland && !voiceModel.speculativeStatus.isEmpty {
+                            Text(voiceModel.speculativeStatus)
+                                .font(.system(size: 10, weight: .semibold))
+                                .padding(.horizontal, 5).padding(.vertical, 2)
+                                .background(brandCyan.opacity(0.22), in: Capsule())
+                                .foregroundStyle(brandCyan)
+                        }
+                        Spacer(minLength: 4)
+                        if session.isWorking || session.inCall {
+                            Image(systemName: "chevron.down")
+                                .font(.system(size: 11, weight: .semibold))
+                        } else {
+                            Text(session.shortcutRegistered ? "⌥⇧Space" : "展开")
+                                .font(.system(size: 11.5, weight: .medium))
+                                .opacity(0.78)
+                        }
                     }
-                    .accessibilityLabel("展开 OhMyDive")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .contentShape(Rectangle())
+                    .overlay {
+                        PanelDragSurface(
+                            dragController: dragController,
+                            showsGrabCursor: true,
+                            accessibilityButtonLabel: "展开 OhMyDive",
+                            onClick: { session.expandCompactResult() },
+                            onHoverChanged: { compactIslandHovering = $0 }
+                        )
+                    }
+                    .help("点按展开，按住拖动可自由移动位置（右键可回到顶部居中）")
 
                     if session.isWorking {
                         stopButton
@@ -289,7 +310,7 @@ struct CommandPanel: View {
                 }
                 .buttonStyle(.plain)
                 .foregroundStyle(.white)
-                .padding(.leading, 10)
+                .padding(.leading, 12)
                 .padding(.trailing, session.isWorking ? 9 : 14)
                 .frame(width: islandWidth, height: 44)
                 .background(
@@ -313,20 +334,32 @@ struct CommandPanel: View {
 
     private var headerBar: some View {
         HStack(spacing: 10) {
-            logoBadge
-            VStack(alignment: .leading, spacing: 0) {
-                Text("OhMyDive")
-                    .font(.system(size: 17, weight: .bold, design: .rounded))
-                    .lineLimit(1)
-                Text(session.target == .phone ? "iPhone 助手" : "桌面助手")
-                    .font(.system(size: 10.5, weight: .medium))
-                    .foregroundStyle(session.target == .phone ? brandBlue : .secondary)
-                    .lineLimit(1)
+            HStack(spacing: 10) {
+                logoBadge
+                VStack(alignment: .leading, spacing: 0) {
+                    Text("OhMyDive")
+                        .font(.system(size: 17, weight: .bold, design: .rounded))
+                        .lineLimit(1)
+                    Text(session.target == .phone ? "iPhone 助手" : "桌面助手")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(session.target == .phone ? brandBlue : .secondary)
+                        .lineLimit(1)
+                }
+                .fixedSize(horizontal: true, vertical: false)
+                statusPill
+                    .padding(.leading, 2)
+                Spacer(minLength: 4)
             }
-            .fixedSize(horizontal: true, vertical: false)
-            statusPill
-                .padding(.leading, 2)
-            Spacer(minLength: 4)
+            .frame(minHeight: 32)
+            .contentShape(Rectangle())
+            .overlay {
+                PanelDragSurface(
+                    dragController: dragController,
+                    showsGrabCursor: true,
+                    onDoubleClick: { dragController.resetPosition() }
+                )
+            }
+            .help("按住拖动悬浮窗，双击或右键可回到顶部居中")
             if !session.isWorking {
                 HStack(spacing: 6) {
                     windowPickerMenu
@@ -360,7 +393,7 @@ struct CommandPanel: View {
             }
             .buttonStyle(.plain)
             .accessibilityLabel("收起")
-            .help("收起到屏幕顶部（⌥⇧Space）")
+            .help("收起为悬浮胶囊（⌥⇧Space）")
         }
     }
 
@@ -1531,8 +1564,10 @@ struct CompactResultCapsuleView: View {
     let phase: TaskSessionState.Phase
     let message: String
     let subtitle: String
+    var dragController: PanelDragController? = nil
     let onExpand: () -> Void
     let onDismiss: () -> Void
+    @State private var isHoveringDragArea = false
 
     private var isCompleted: Bool { phase == .completed }
 
@@ -1553,38 +1588,57 @@ struct CompactResultCapsuleView: View {
 
     var body: some View {
         HStack(spacing: 10) {
-            Button(action: onExpand) {
-                HStack(spacing: 10) {
-                    ZStack {
-                        Circle()
-                            .fill(accentColor.opacity(0.20))
-                            .frame(width: 28, height: 28)
-                        Circle()
-                            .fill(accentColor)
-                            .frame(width: 21, height: 21)
-                        Image(systemName: iconName)
-                            .font(.system(size: 10.5, weight: .bold))
-                            .foregroundStyle(.white)
-                    }
-
-                    VStack(alignment: .leading, spacing: 1.5) {
-                        Text(message.isEmpty ? (isCompleted ? "任务已完成" : "任务已结束") : message)
-                            .font(.system(size: 12.5, weight: .semibold))
-                            .foregroundStyle(.white)
-                            .lineLimit(1)
-                            .truncationMode(.tail)
-                        Text(subtitle)
-                            .font(.system(size: 10.5, weight: .medium))
-                            .monospacedDigit()
-                            .foregroundStyle(.white.opacity(0.68))
-                            .lineLimit(1)
-                    }
-                    Spacer(minLength: 0)
+            let mainContent = HStack(spacing: 9) {
+                CompactDragGrip(highlighted: isHoveringDragArea)
+                ZStack {
+                    Circle()
+                        .fill(accentColor.opacity(0.20))
+                        .frame(width: 28, height: 28)
+                    Circle()
+                        .fill(accentColor)
+                        .frame(width: 21, height: 21)
+                    Image(systemName: iconName)
+                        .font(.system(size: 10.5, weight: .bold))
+                        .foregroundStyle(.white)
                 }
-                .contentShape(Rectangle())
+
+                VStack(alignment: .leading, spacing: 1.5) {
+                    Text(message.isEmpty ? (isCompleted ? "任务已完成" : "任务已结束") : message)
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    Text(subtitle)
+                        .font(.system(size: 10.5, weight: .medium))
+                        .monospacedDigit()
+                        .foregroundStyle(.white.opacity(0.68))
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 0)
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel("查看任务结果详情")
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .contentShape(Rectangle())
+
+            if let dragController {
+                mainContent
+                    .overlay {
+                        PanelDragSurface(
+                            dragController: dragController,
+                            showsGrabCursor: true,
+                            accessibilityButtonLabel: "查看任务结果详情",
+                            onClick: onExpand,
+                            onDismiss: onDismiss,
+                            onHoverChanged: { isHoveringDragArea = $0 }
+                        )
+                    }
+                    .help("点按展开详情，按住拖动可自由移动位置")
+            } else {
+                Button(action: onExpand) {
+                    mainContent
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("查看任务结果详情")
+            }
 
             Button(action: onExpand) {
                 Text("详情")
@@ -1608,9 +1662,9 @@ struct CompactResultCapsuleView: View {
             .accessibilityLabel("关闭提示")
             .help("收起结果提示")
         }
-        .padding(.leading, 11)
+        .padding(.leading, 12)
         .padding(.trailing, 10)
-        .frame(width: 444, height: 52)
+        .frame(width: 456, height: 52)
         .background(
             LinearGradient(
                 colors: [

@@ -5,15 +5,28 @@ import DiveCore
 
 @MainActor
 final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
+    private static let savedAnchorDefaultsKey = "ohmydive.panel.anchor.v1"
+
     private var panel: FloatingPanel?
     private var shortcut: PanelShortcut?
     private let overlay = ScreenOverlay()
     private let takeover = TakeoverMonitor()
+    private let dragController = PanelDragController()
     private lazy var session = SkyDiveSession(overlay: overlay, takeover: takeover)
     private var mcpHost: MCPBridgeHost?
     private var phoneWindow: PhoneWindowController?
     private var targetObserver: AnyCancellable?
+    private var screenParametersObserver: NSObjectProtocol?
+
+    private var savedAnchor: SavedPanelAnchor?
+    private var programmaticFrameUpdateCount = 0
+    private var isProgrammaticFrameUpdate: Bool { programmaticFrameUpdateCount > 0 }
+    private var persistenceEnabled = true
+    private var persistAnchorWorkItem: DispatchWorkItem?
+
     var testSession: SkyDiveSession { session }
+    var testDragController: PanelDragController { dragController }
+    var testHasSavedAnchor: Bool { savedAnchor != nil }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.applicationIconImage = OhMyDiveBrand.appIconNSImage
@@ -28,6 +41,14 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
             return
         }
+
+        let args = CommandLine.arguments
+        let isSelfCheck = args.contains("--panel-selfcheck")
+        persistenceEnabled = !isSelfCheck
+        if persistenceEnabled {
+            savedAnchor = loadSavedAnchor()
+        }
+
         shortcut = PanelShortcut { [weak self] in
             Task { @MainActor in
                 self?.toggleShortcut()
@@ -36,16 +57,20 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
         session.shortcutRegistered = (shortcut != nil)
 
         takeover.setPanelFrameProvider { [weak self] in
-            guard let frame = self?.panel?.frame else { return nil }
+            guard let self, let frame = self.panel?.frame else { return nil }
+            let pad: CGFloat = self.dragController.isDragging ? 24 : 0
+            let effective = frame.insetBy(dx: -pad, dy: -pad)
             let primaryHeight = Double(NSScreen.screens.first?.frame.height ?? NSScreen.main?.frame.height ?? 900)
             let q = DisplayLayout.appKitToQuartz(
-                rect: CropBox(x: frame.minX, y: frame.minY, width: frame.width, height: frame.height),
+                rect: CropBox(x: effective.minX, y: effective.minY, width: effective.width, height: effective.height),
                 primaryHeight: primaryHeight
             )
             return CGRect(x: q.x, y: q.y, width: q.width, height: q.height)
         }
 
-        let rootView = CommandPanel(session: session) { [weak self] newSize in
+        configureDragController()
+
+        let rootView = CommandPanel(session: session, dragController: dragController) { [weak self] newSize in
             self?.resizePanel(to: newSize)
         }
         let hosting = NSHostingView(rootView: rootView)
@@ -70,17 +95,23 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
         floating.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         floating.contentView = hosting
         floating.delegate = self
+        floating.frameConstrainer = { [weak self] proposed in
+            guard let self, !self.isProgrammaticFrameUpdate, !self.dragController.isDragging else {
+                return proposed
+            }
+            return self.clampLiveDragFrame(proposed, cursor: NSEvent.mouseLocation)
+        }
 
         self.panel = floating
         observeTarget()
+        observeScreenParameters()
         resizePanel(to: floating.frame.size)
         floating.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
 
         // Preload local ASR + Jev voice models in the background right after the panel is visible
         // so opening voice input has zero model-load wait (skip only for non-voice --panel-selfcheck).
-        let args = CommandLine.arguments
-        let skipPreload = args.contains("--panel-selfcheck") && !args.contains("--voice")
+        let skipPreload = isSelfCheck && !args.contains("--voice")
         if !skipPreload {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
                 self?.session.voice.preload()
@@ -90,7 +121,6 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
         // Start local Streamable HTTP MCP server hosted inside OhMyDive.app so external agents
         // (WorkBuddy, Claude Code, Codex, OpenCode, etc.) inherit this signed app's TCC grants.
         let mcpDisabled = ProcessInfo.processInfo.environment["OHMYDIVE_MCP_DISABLE"] == "1"
-        let isSelfCheck = args.contains("--panel-selfcheck")
         if !mcpDisabled && !isSelfCheck {
             let host = MCPBridgeHost(executor: LiveMCPExecutor(session: session))
             self.mcpHost = host
@@ -101,6 +131,48 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 } catch {
                     RunLogger.appendLine("MCP server failed to start: \(error.localizedDescription)")
                 }
+            }
+        }
+    }
+
+    private func configureDragController() {
+        dragController.isCompactProvider = { [weak self] in
+            self?.session.compact ?? false
+        }
+        dragController.onLiveDragFrame = { [weak self] proposed, cursor in
+            self?.clampLiveDragFrame(proposed, cursor: cursor) ?? proposed
+        }
+        dragController.onDragStateChanged = { [weak self] dragging in
+            guard let self else { return }
+            if self.session.compactResultVisible {
+                self.session.setCompactResultHovering(dragging)
+            }
+        }
+        dragController.onDragEnded = { [weak self] finalFrame, cursor in
+            self?.finishUserDrag(finalFrame: finalFrame, cursor: cursor)
+        }
+        dragController.onResetPosition = { [weak self] in
+            self?.resetPanelPosition(animated: true)
+        }
+        dragController.onToggleCompact = { [weak self] in
+            guard let self else { return }
+            if self.session.compact {
+                self.session.expandCompactResult()
+            } else {
+                self.session.compact = true
+            }
+        }
+    }
+
+    private func observeScreenParameters() {
+        screenParametersObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, let panel = self.panel else { return }
+                self.resizePanel(to: panel.frame.size)
             }
         }
     }
@@ -157,15 +229,120 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
         return NSScreen.screens.first { $0.frame.contains(loc) } ?? NSScreen.main ?? NSScreen.screens.first
     }
 
-    private func resizePanel(to size: CGSize, on targetScreen: NSScreen? = nil) {
-        guard let panel,
-              let visible = (targetScreen ?? panel.screen ?? screenUnderMouse())?.visibleFrame else { return }
-        let origin = NSPoint(
-            x: visible.midX - size.width / 2,
-            y: visible.maxY - size.height - 12
+    private static func displayID(for screen: NSScreen) -> UInt32 {
+        (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value ?? 0
+    }
+
+    private static func currentScreenAreas() -> [ScreenVisibleArea] {
+        NSScreen.screens.map { screen in
+            ScreenVisibleArea(
+                displayID: displayID(for: screen),
+                frame: panelRect(from: screen.frame),
+                visibleFrame: panelRect(from: screen.visibleFrame)
+            )
+        }
+    }
+
+    private static func panelRect(from rect: NSRect) -> PanelRect {
+        PanelRect(
+            x: Double(rect.minX),
+            y: Double(rect.minY),
+            width: Double(rect.width),
+            height: Double(rect.height)
         )
-        panel.setFrame(NSRect(origin: origin, size: size), display: true)
-        panel.invalidateShadow()
+    }
+
+    private static func nsRect(from rect: PanelRect) -> NSRect {
+        NSRect(x: rect.x, y: rect.y, width: rect.width, height: rect.height)
+    }
+
+    private func clampLiveDragFrame(_ proposed: NSRect, cursor: NSPoint) -> NSRect {
+        let screens = Self.currentScreenAreas()
+        guard !screens.isEmpty else { return proposed }
+        let clamped = PanelPlacement.clampForLiveDrag(
+            proposedFrame: Self.panelRect(from: proposed),
+            screens: screens,
+            cursor: PanelPoint(x: Double(cursor.x), y: Double(cursor.y))
+        )
+        return Self.nsRect(from: clamped)
+    }
+
+    private func finishUserDrag(finalFrame: NSRect, cursor: NSPoint) {
+        guard let panel else { return }
+        let screens = Self.currentScreenAreas()
+        guard let settled = PanelPlacement.settleAfterDrag(
+            frame: Self.panelRect(from: finalFrame),
+            screens: screens,
+            cursor: PanelPoint(x: Double(cursor.x), y: Double(cursor.y))
+        ) else { return }
+
+        let targetRect = Self.nsRect(from: settled.frame)
+        if abs(targetRect.minX - panel.frame.minX) > 0.5 || abs(targetRect.minY - panel.frame.minY) > 0.5 {
+            applyPanelFrame(targetRect, animated: false)
+        } else {
+            panel.invalidateShadow()
+        }
+
+        savedAnchor = PanelPlacement.makeAnchor(for: settled.frame, on: settled.screen)
+        persistSavedAnchorNow()
+    }
+
+    func resetPanelPosition(animated: Bool = false) {
+        savedAnchor = nil
+        clearPersistedAnchor()
+        guard let panel else { return }
+        resizePanel(to: panel.frame.size, on: panel.screen ?? screenUnderMouse(), animated: animated)
+    }
+
+    private func applyPanelFrame(_ rect: NSRect, animated: Bool) {
+        guard let panel else { return }
+        if animated {
+            programmaticFrameUpdateCount += 1
+            NSAnimationContext.runAnimationGroup({ ctx in
+                ctx.duration = 0.16
+                ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                panel.animator().setFrame(rect, display: true)
+            }, completionHandler: { [weak self] in
+                Task { @MainActor in
+                    guard let self else { return }
+                    self.programmaticFrameUpdateCount = max(0, self.programmaticFrameUpdateCount - 1)
+                    self.panel?.invalidateShadow()
+                }
+            })
+        } else {
+            programmaticFrameUpdateCount += 1
+            panel.setFrame(rect, display: true)
+            programmaticFrameUpdateCount = max(0, programmaticFrameUpdateCount - 1)
+            panel.invalidateShadow()
+        }
+    }
+
+    private func resizePanel(to size: CGSize, on targetScreen: NSScreen? = nil, animated: Bool = false) {
+        guard let panel else { return }
+        let screens = Self.currentScreenAreas()
+        guard !screens.isEmpty else { return }
+
+        let preferredID = targetScreen.map(Self.displayID(for:))
+        let fallbackID = (panel.screen ?? screenUnderMouse()).map(Self.displayID(for:))
+        let resolved = PanelPlacement.resolveFrame(
+            size: PanelSize(width: Double(size.width), height: Double(size.height)),
+            anchor: savedAnchor,
+            screens: screens,
+            preferredDisplayID: preferredID,
+            fallbackDisplayID: fallbackID
+        )
+
+        // When explicitly summoned onto another monitor via shortcut, adopt that display
+        // so subsequent resizes remain on the monitor the user is looking at.
+        if let preferredID,
+           let anchor = savedAnchor,
+           preferredID != anchor.displayID,
+           let newScreen = screens.first(where: { $0.displayID == resolved.resolvedDisplayID }) {
+            savedAnchor = PanelPlacement.makeAnchor(for: resolved.frame, on: newScreen)
+            persistSavedAnchorNow()
+        }
+
+        applyPanelFrame(Self.nsRect(from: resolved.frame), animated: animated)
     }
 
     private func toggleShortcut() {
@@ -191,6 +368,66 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
+    // MARK: - Anchor Persistence
+
+    private func loadSavedAnchor() -> SavedPanelAnchor? {
+        guard let data = UserDefaults.standard.data(forKey: Self.savedAnchorDefaultsKey) else {
+            return nil
+        }
+        return try? JSONDecoder().decode(SavedPanelAnchor.self, from: data)
+    }
+
+    private func persistSavedAnchorNow() {
+        persistAnchorWorkItem?.cancel()
+        persistAnchorWorkItem = nil
+        guard persistenceEnabled else { return }
+        guard let savedAnchor else {
+            UserDefaults.standard.removeObject(forKey: Self.savedAnchorDefaultsKey)
+            return
+        }
+        if let data = try? JSONEncoder().encode(savedAnchor) {
+            UserDefaults.standard.set(data, forKey: Self.savedAnchorDefaultsKey)
+        }
+    }
+
+    private func schedulePersistSavedAnchor() {
+        guard persistenceEnabled else { return }
+        persistAnchorWorkItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            Task { @MainActor in
+                self?.persistSavedAnchorNow()
+            }
+        }
+        persistAnchorWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: work)
+    }
+
+    private func clearPersistedAnchor() {
+        persistAnchorWorkItem?.cancel()
+        persistAnchorWorkItem = nil
+        guard persistenceEnabled else { return }
+        UserDefaults.standard.removeObject(forKey: Self.savedAnchorDefaultsKey)
+    }
+
+    // MARK: - NSApplicationDelegate & NSWindowDelegate
+
+    func windowDidMove(_ notification: Notification) {
+        guard let moved = notification.object as? NSWindow,
+              moved === panel,
+              !isProgrammaticFrameUpdate,
+              !dragController.isDragging else { return }
+        let screens = Self.currentScreenAreas()
+        let frame = Self.panelRect(from: moved.frame)
+        let cursor = NSEvent.mouseLocation
+        guard let screen = PanelPlacement.screenContainingMost(
+            of: frame,
+            in: screens,
+            fallbackCursor: PanelPoint(x: Double(cursor.x), y: Double(cursor.y))
+        ) else { return }
+        savedAnchor = PanelPlacement.makeAnchor(for: frame, on: screen)
+        schedulePersistSavedAnchor()
+    }
+
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         session.compact = false
         session.warmupNetwork()
@@ -198,7 +435,13 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
         return true
     }
 
-    func shutdownForCheck() {
+    private func cleanupResources() {
+        persistAnchorWorkItem?.cancel()
+        persistAnchorWorkItem = nil
+        if let observer = screenParametersObserver {
+            NotificationCenter.default.removeObserver(observer)
+            screenParametersObserver = nil
+        }
         mcpHost?.stop(removeStatusFile: true)
         mcpHost = nil
         session.voice.model.shutdown()
@@ -209,15 +452,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
         shortcut = nil
     }
 
+    func shutdownForCheck() {
+        cleanupResources()
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
-        mcpHost?.stop(removeStatusFile: true)
-        mcpHost = nil
-        session.voice.model.shutdown()
-        session.stop()
-        session.phone.close()
-        overlay.hide()
-        takeover.stop()
-        shortcut = nil
+        cleanupResources()
     }
 
     func windowWillClose(_ notification: Notification) {
