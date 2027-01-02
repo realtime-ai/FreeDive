@@ -298,11 +298,11 @@ struct CommandPanel: View {
                             dragController: dragController,
                             showsGrabCursor: true,
                             accessibilityButtonLabel: "展开 OhMyDive",
-                            onClick: { session.expandCompactResult() },
+                            onClick: { dragController.toggleCompact() },
                             onHoverChanged: { compactIslandHovering = $0 }
                         )
                     }
-                    .help("点按展开，按住拖动可自由移动位置（右键可回到顶部居中）")
+                    .help("点按展开，按住拖动可自由移动，拖到顶部灵动岛附近自动隐藏")
 
                     if session.isWorking {
                         stopButton
@@ -359,7 +359,7 @@ struct CommandPanel: View {
                     onDoubleClick: { dragController.resetPosition() }
                 )
             }
-            .help("按住拖动悬浮窗，双击或右键可回到顶部居中")
+            .help("按住拖动悬浮窗，拖到顶部灵动岛附近自动隐藏，双击或右键可回到顶部居中")
             if !session.isWorking {
                 HStack(spacing: 6) {
                     windowPickerMenu

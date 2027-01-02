@@ -225,6 +225,100 @@ enum PanelSelfCheck {
         }
         print("PANEL_CHECK header double-click reset OK")
 
+        // 7. Notch / Dynamic Island auto-hide: drag near notch -> auto-hide -> exit gate -> hover reveal -> grace auto-rehide -> drag away undock.
+        controller.testNotchSuppressAutoPoll = true
+        var notchNow: Double = 100.0
+        controller.testNotchCursorProvider = { syntheticCursor }
+        controller.testNotchNowProvider = { notchNow }
+        defer {
+            controller.testNotchSuppressAutoPoll = false
+            controller.testNotchCursorProvider = nil
+            controller.testNotchNowProvider = nil
+        }
+
+        let screen = afterSettings.screen ?? NSScreen.main ?? NSScreen.screens.first!
+        let notchPoint = NSPoint(x: screen.frame.midX, y: screen.frame.maxY - 12)
+        let awayPoint = NSPoint(x: screen.frame.midX, y: screen.visibleFrame.midY)
+
+        // Drag expanded panel via its top-center grab bar straight up into the notch area and release.
+        let grabBarCenterX = afterSettings.frame.width / 2
+        let dyToNotch = (screen.frame.maxY - 12) - (afterSettings.frame.maxY - 8)
+        drag(afterSettings, topX: grabBarCenterX, topY: 8, dx: 0, dy: dyToNotch) { syntheticCursor = $0 }
+        try? await Task.sleep(for: .milliseconds(360))
+        guard controller.testIsNotchDocked,
+              controller.testIsNotchHidden,
+              panelWindow() == nil else {
+            print("PANEL_CHECK FAILED: dragging to notch did not auto-hide (docked=\(controller.testIsNotchDocked) hidden=\(controller.testIsNotchHidden) visible=\(panelWindow() != nil))")
+            return false
+        }
+
+        // Cursor still at notch right after drop must NOT immediately pop back out.
+        syntheticCursor = notchPoint
+        controller.testSimulateNotchHover(cursor: notchPoint, now: notchNow)
+        notchNow += 0.30
+        controller.testSimulateNotchHover(cursor: notchPoint, now: notchNow)
+        guard controller.testIsNotchHidden, panelWindow() == nil else {
+            print("PANEL_CHECK FAILED: notch exit gate bounced open immediately after dock")
+            return false
+        }
+
+        // Move cursor away to clear exit gate, then return to notch and dwell to reveal.
+        notchNow += 0.50
+        syntheticCursor = awayPoint
+        controller.testSimulateNotchHover(cursor: awayPoint, now: notchNow)
+        notchNow += 0.50
+        syntheticCursor = notchPoint
+        controller.testSimulateNotchHover(cursor: notchPoint, now: notchNow)
+        notchNow += 0.15
+        controller.testSimulateNotchHover(cursor: notchPoint, now: notchNow)
+        try? await Task.sleep(for: .milliseconds(360))
+        guard controller.testIsNotchRevealed,
+              let revealedWin = panelWindow(),
+              abs(revealedWin.frame.midX - screen.frame.midX) < 8 else {
+            print("PANEL_CHECK FAILED: hover at notch did not reveal panel (revealed=\(controller.testIsNotchRevealed) visible=\(panelWindow() != nil))")
+            return false
+        }
+        print("PANEL_CHECK notch dock hide & hover reveal OK")
+
+        // Fold to compact island, move cursor away -> auto-rehides into notch after grace period.
+        session.compact = true
+        try? await Task.sleep(for: .milliseconds(160))
+        notchNow += 0.50
+        syntheticCursor = awayPoint
+        controller.testSimulateNotchHover(cursor: awayPoint, now: notchNow)
+        notchNow += 0.55
+        controller.testSimulateNotchHover(cursor: awayPoint, now: notchNow)
+        try? await Task.sleep(for: .milliseconds(360))
+        guard controller.testIsNotchHidden, panelWindow() == nil else {
+            print("PANEL_CHECK FAILED: compact docked panel did not auto-rehide after cursor left")
+            return false
+        }
+
+        // Hover notch again -> compact island reappears -> drag away from notch -> cleanly undocks!
+        notchNow += 0.50
+        syntheticCursor = notchPoint
+        controller.testSimulateNotchHover(cursor: notchPoint, now: notchNow)
+        notchNow += 0.15
+        controller.testSimulateNotchHover(cursor: notchPoint, now: notchNow)
+        try? await Task.sleep(for: .milliseconds(360))
+        guard controller.testIsNotchRevealed, let revealedIsland = panelWindow() else {
+            print("PANEL_CHECK FAILED: second notch hover did not reveal compact island")
+            return false
+        }
+        drag(revealedIsland, topX: 120, topY: 22, dx: -140, dy: -160) { syntheticCursor = $0 }
+        try? await Task.sleep(for: .milliseconds(200))
+        guard !controller.testIsNotchDocked,
+              panelWindow() != nil else {
+            print("PANEL_CHECK FAILED: dragging away from notch did not undock (docked=\(controller.testIsNotchDocked))")
+            return false
+        }
+        print("PANEL_CHECK notch auto-rehide & drag-away undock OK")
+
+        // Restore clean expanded default state for any subsequent voice checks.
+        session.expandCompactResult()
+        controller.resetPanelPosition(animated: false)
+        try? await Task.sleep(for: .milliseconds(200))
+
         if voice {
             // 7. Voice quick-call from the composer starts the local engine without opening the
             // microphone unless macOS has already granted it (locked screens cannot show prompts).

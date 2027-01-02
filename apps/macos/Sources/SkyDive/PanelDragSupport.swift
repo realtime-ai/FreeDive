@@ -2,15 +2,22 @@ import AppKit
 import DiveCore
 import SwiftUI
 
-/// Bridges AppKit live window dragging, multi-display clamping, and position reset
-/// between SwiftUI surfaces (`CommandPanel`) and `AppController`.
+/// Bridges AppKit live window dragging, multi-display clamping, notch auto-hide docking,
+/// and position reset between SwiftUI surfaces (`CommandPanel`) and `AppController`.
 @MainActor
-final class PanelDragController {
+final class PanelDragController: ObservableObject {
+    @Published var isNotchDocked = false
+    @Published var isHoveringNotchDrop = false
+
     var onLiveDragFrame: ((NSRect, NSPoint) -> NSRect)?
     var onDragStateChanged: ((Bool) -> Void)?
-    var onDragEnded: ((NSRect, NSPoint) -> Void)?
+    var onDragCancelled: (() -> Void)?
+    /// Called with `(settledWindowFrame, rawProposedFrame, endCursorScreenPoint)`.
+    var onDragEnded: ((NSRect, NSRect, NSPoint) -> Void)?
     var onResetPosition: (() -> Void)?
     var onToggleCompact: (() -> Void)?
+    var onDockToNotch: (() -> Void)?
+    var onUndockFromNotch: (() -> Void)?
     var isCompactProvider: (() -> Bool)?
 
     /// Resolves global AppKit screen coordinates for a mouse event.
@@ -30,19 +37,21 @@ final class PanelDragController {
         onLiveDragFrame?(proposedFrame, cursor) ?? proposedFrame
     }
 
-    func endDrag(finalFrame: NSRect, cursor: NSPoint) {
+    func endDrag(finalFrame: NSRect, proposedFrame: NSRect, cursor: NSPoint) {
         let wasDragging = isDragging
         isDragging = false
         if wasDragging {
             onDragStateChanged?(false)
         }
-        onDragEnded?(finalFrame, cursor)
+        onDragEnded?(finalFrame, proposedFrame, cursor)
     }
 
     func cancelDragIfNeeded() {
         guard isDragging else { return }
         isDragging = false
+        isHoveringNotchDrop = false
         onDragStateChanged?(false)
+        onDragCancelled?()
     }
 
     func resetPosition() {
@@ -51,6 +60,14 @@ final class PanelDragController {
 
     func toggleCompact() {
         onToggleCompact?()
+    }
+
+    func dockToNotch() {
+        onDockToNotch?()
+    }
+
+    func undockFromNotch() {
+        onUndockFromNotch?()
     }
 }
 
@@ -200,12 +217,25 @@ final class PanelDragHandleNSView: NSView {
         guard isTracking else { return }
         let wasDragging = didDrag
         let currentWindow = window
+        let startMouse = dragStartMouseScreen
+        let startOrigin = dragStartWindowOrigin
         let endMouse = currentWindow.map { dragController.screenPointProvider(event, $0) }
         resetTrackingState()
 
         if wasDragging {
             if let currentWindow, let endMouse {
-                dragController.endDrag(finalFrame: currentWindow.frame, cursor: endMouse)
+                let proposedFrame: NSRect
+                if let startMouse, let startOrigin {
+                    proposedFrame = NSRect(
+                        x: startOrigin.x + (endMouse.x - startMouse.x),
+                        y: startOrigin.y + (endMouse.y - startMouse.y),
+                        width: currentWindow.frame.width,
+                        height: currentWindow.frame.height
+                    )
+                } else {
+                    proposedFrame = currentWindow.frame
+                }
+                dragController.endDrag(finalFrame: currentWindow.frame, proposedFrame: proposedFrame, cursor: endMouse)
             } else {
                 dragController.cancelDragIfNeeded()
             }
@@ -230,6 +260,24 @@ final class PanelDragHandleNSView: NSView {
         toggleItem.target = self
         menu.addItem(toggleItem)
 
+        if dragController.isNotchDocked {
+            let undockItem = NSMenuItem(
+                title: "取消灵动岛自动隐藏",
+                action: #selector(handleUndockFromNotch),
+                keyEquivalent: ""
+            )
+            undockItem.target = self
+            menu.addItem(undockItem)
+        } else {
+            let dockItem = NSMenuItem(
+                title: "吸附到灵动岛自动隐藏",
+                action: #selector(handleDockToNotch),
+                keyEquivalent: ""
+            )
+            dockItem.target = self
+            menu.addItem(dockItem)
+        }
+
         let resetItem = NSMenuItem(
             title: "回到顶部居中",
             action: #selector(handleResetPosition),
@@ -253,6 +301,14 @@ final class PanelDragHandleNSView: NSView {
 
     @objc private func handleToggleCompact() {
         dragController.toggleCompact()
+    }
+
+    @objc private func handleDockToNotch() {
+        dragController.dockToNotch()
+    }
+
+    @objc private func handleUndockFromNotch() {
+        dragController.undockFromNotch()
     }
 
     @objc private func handleResetPosition() {
@@ -310,17 +366,24 @@ final class PanelDragHandleNSView: NSView {
 
 /// Subtle top-center grabber bar overlaid in the expanded panel's top margin (does not shift header layout).
 struct PanelTopGrabBar: View {
-    let dragController: PanelDragController
+    @ObservedObject var dragController: PanelDragController
     @State private var isHovering = false
+
+    private let brandCyan = Color(red: 0.24, green: 0.80, blue: 1.0)
 
     var body: some View {
         ZStack(alignment: .top) {
             Color.clear
             Capsule()
-                .fill(Color.primary.opacity(isHovering ? 0.36 : 0.16))
+                .fill(
+                    dragController.isNotchDocked
+                        ? brandCyan.opacity(isHovering ? 0.80 : 0.48)
+                        : Color.primary.opacity(isHovering ? 0.36 : 0.16)
+                )
                 .frame(width: isHovering ? 42 : 34, height: 4)
                 .padding(.top, 6)
                 .animation(.easeOut(duration: 0.14), value: isHovering)
+                .animation(.easeOut(duration: 0.18), value: dragController.isNotchDocked)
         }
         .frame(width: 148, height: 16)
         .overlay {
@@ -331,7 +394,11 @@ struct PanelTopGrabBar: View {
                 onHoverChanged: { isHovering = $0 }
             )
         }
-        .help("按住拖动可自由移动悬浮窗，双击或右键可回到顶部居中")
+        .help(
+            dragController.isNotchDocked
+                ? "已吸附灵动岛自动隐藏：拖离顶部可恢复常驻，鼠标移到顶部灵动岛可随时唤出"
+                : "按住拖动可自由移动，拖到顶部灵动岛附近自动隐藏，双击或右键可回到顶部居中"
+        )
     }
 }
 

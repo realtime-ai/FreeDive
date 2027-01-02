@@ -47,6 +47,15 @@ final class TakeoverMonitor: @unchecked Sendable {
         return machine.lastYieldReason
     }
 
+    /// True while SkyDive is actively suppressing its own synthetic mouse/keyboard actions,
+    /// so UI hover detectors (such as notch auto-reveal) ignore AI-driven cursor motion.
+    var isSuppressingSyntheticInput: Bool {
+        let now = monotonicMs()
+        lock.lock()
+        defer { lock.unlock() }
+        return machine.active && now < machine.syntheticUntilMs
+    }
+
     func setPanelFrameProvider(_ provider: @escaping () -> CGRect?) {
         lock.lock()
         panelFrameProvider = provider

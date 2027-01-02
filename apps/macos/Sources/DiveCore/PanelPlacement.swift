@@ -67,11 +67,19 @@ public struct ScreenVisibleArea: Equatable, Sendable {
     public var frame: PanelRect
     /// Usable area excluding menu bar and Dock.
     public var visibleFrame: PanelRect
+    /// Hardware camera notch rectangle in AppKit coordinates when present (e.g. MacBook Pro).
+    public var notchRect: PanelRect?
 
-    public init(displayID: UInt32, frame: PanelRect, visibleFrame: PanelRect) {
+    public init(
+        displayID: UInt32,
+        frame: PanelRect,
+        visibleFrame: PanelRect,
+        notchRect: PanelRect? = nil
+    ) {
         self.displayID = displayID
         self.frame = frame
         self.visibleFrame = visibleFrame
+        self.notchRect = notchRect
     }
 }
 
@@ -241,7 +249,8 @@ public enum PanelPlacement {
         proposedFrame: PanelRect,
         screens: [ScreenVisibleArea],
         cursor: PanelPoint,
-        edgeMargin: Double = defaultEdgeMargin
+        edgeMargin: Double = defaultEdgeMargin,
+        allowTopNotchFlush: Bool = false
     ) -> PanelRect {
         guard !screens.isEmpty else { return proposedFrame }
         guard let active = activeScreen(for: cursor, fallbackFrame: proposedFrame, in: screens) else {
@@ -284,7 +293,8 @@ public enum PanelPlacement {
 
         var y = proposedFrame.y
         let minY = visible.minY + edgeMargin
-        let maxY = visible.maxY - edgeMargin - proposedFrame.height
+        let topEdgeMargin = allowTopNotchFlush ? 0 : edgeMargin
+        let maxY = visible.maxY - topEdgeMargin - proposedFrame.height
         if !hasTopNeighbor && !hasBottomNeighbor {
             y = maxY >= minY ? min(max(y, minY), maxY) : (visible.maxY - proposedFrame.height)
         } else {
